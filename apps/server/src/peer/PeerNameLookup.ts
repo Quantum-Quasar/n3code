@@ -284,7 +284,12 @@ export const makeFetch = (
   lookup: NodeNet.LookupFunction,
   proxy?: Undici.EnvHttpProxyAgent.Options,
 ) => {
-  const undici = loadUndici();
+  let undici: typeof Undici;
+  try {
+    undici = loadUndici();
+  } catch {
+    return { fetch: globalThis.fetch, close: () => Promise.resolve() };
+  }
   const dispatcher = makeHttp1Dispatcher(undici, { connect: { lookup } }, proxy);
   const fetch = ((input, init) =>
     undici.fetch(

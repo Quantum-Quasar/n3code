@@ -39,11 +39,22 @@ import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/share
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { createFallbackFileFinder } from "./FallbackFileFinder.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
-// fff-node's native library stays external; single-executables require disk packages instead of importing them.
+// fff-node's native library stays external; standalone native builds fall back to FallbackFileFinder when absent.
 const requireForFff = NodeModule.createRequire(import.meta.url);
-const { FileFinder } = requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node");
+let cachedFffFileFinder: typeof import("@ff-labs/fff-node").FileFinder | null | undefined;
+function loadFffFileFinder(): typeof import("@ff-labs/fff-node").FileFinder | null {
+  if (cachedFffFileFinder !== undefined) return cachedFffFileFinder;
+  try {
+    const mod = requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node");
+    cachedFffFileFinder = mod.FileFinder;
+  } catch {
+    cachedFffFileFinder = null;
+  }
+  return cachedFffFileFinder;
+}
 
 // A glob intersects existing extension constraints; fff ORs bare `*.ext` constraints together.
 const IMAGE_SEARCH_CONSTRAINT = `**/*.{${PROJECT_FAVICON_EXTENSIONS.map((extension) =>
@@ -972,14 +983,19 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
   variant: WorkspaceSearchIndexVariant,
 ) {
   const result = yield* Effect.try({
-    try: () =>
-      FileFinder.create({
+    try: () => {
+      const FileFinder = loadFffFileFinder();
+      if (FileFinder === null) {
+        return createFallbackFileFinder(cwd);
+      }
+      return FileFinder.create({
         basePath: cwd,
         disableMmapCache: true,
         // Content indexing costs CPU/memory; path-only consumers use the lightweight index.
         disableContentIndexing: variant !== "content",
         aiMode: false,
-      }),
+      });
+    },
     catch: (cause) =>
       new WorkspaceSearchIndexCreateFailed({
         cwd,

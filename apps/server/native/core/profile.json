@@ -1,0 +1,50 @@
+{
+  "profile_format": 2,
+  "name": "n3-server-core",
+  "entry": "src/index.ts",
+  "emission": "llvm",
+  "optimization": "speed",
+  "abi": {
+    "prefix": "srvcore_",
+    "init_symbol": "srvcore_init",
+    "sink_register_symbol": "srvcore_set_panic_sink",
+    "collect_symbol": "srvcore_collect",
+    "result_reset_symbol": "srvcore_reset_results"
+  },
+  "exports": [
+    {
+      "export": "getVersionJson",
+      "symbol": "srvcore_get_version_json",
+      "params": [],
+      "returns": "string"
+    },
+    {
+      "export": "prepareLaunchJson",
+      "symbol": "srvcore_prepare_launch_json",
+      "params": ["string"],
+      "returns": "string"
+    },
+    {
+      "export": "augmentPath",
+      "symbol": "srvcore_augment_path",
+      "params": ["string", "string"],
+      "returns": "string"
+    },
+    {
+      "export": "runSelfTestJson",
+      "symbol": "srvcore_run_self_test_json",
+      "params": [],
+      "returns": "string"
+    }
+  ],
+  "sidecar": {
+    "path": "server.contract.json",
+    "wire_version": 1,
+    "abi_version": 1,
+    "snapshot_format": 1,
+    "build_id_symbol": "srvcore_build_id",
+    "abi_version_symbol": "srvcore_abi_version",
+    "model": "ServerLaunchPlan",
+    "msg": "ServerCoreMsg"
+  }
+}

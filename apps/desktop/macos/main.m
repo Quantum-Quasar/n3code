@@ -412,14 +412,27 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
 - (BOOL)startRealServer {
   NSDictionary *hints = loadRuntimeHints();
-  NSString *serverEntry = resolveServerEntry(hints);
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+  NSString *bundledNativeServer = [bundlePath stringByAppendingPathComponent:@"Contents/MacOS/n3-server"];
+  NSString *bundledLibnode = [bundlePath stringByAppendingPathComponent:@"Contents/Frameworks/libnode.137.dylib"];
+  NSString *bundledServerEntry = [bundlePath stringByAppendingPathComponent:@"Contents/Resources/server/bin.mjs"];
+  const char *forceNodeEnv = getenv("T3CODE_USE_NODE_SERVER");
+  BOOL forceNode = (forceNodeEnv && strcmp(forceNodeEnv, "1") == 0);
+  BOOL useBundledNativeServer =
+      !forceNode &&
+      [fm isExecutableFileAtPath:bundledNativeServer] &&
+      [fm fileExistsAtPath:bundledLibnode] &&
+      [fm fileExistsAtPath:bundledServerEntry];
+
+  NSString *serverEntry = useBundledNativeServer ? bundledServerEntry : resolveServerEntry(hints);
   if (serverEntry.length == 0) {
     fprintf(stderr, "[t3-desktop] could not locate apps/server/dist/bin.mjs\n");
     return NO;
   }
-  NSString *nodeBin = resolveNodeBinary(hints);
+  NSString *nodeBin = useBundledNativeServer ? bundledNativeServer : resolveNodeBinary(hints);
   NSString *repoRoot = hints[@"repoRoot"];
-  if (![repoRoot isKindOfClass:[NSString class]] || repoRoot.length == 0) {
+  if (![repoRoot isKindOfClass:[NSString class]] || repoRoot.length == 0 || ![fm fileExistsAtPath:repoRoot]) {
     const char *envRoot = getenv("T3CODE_REPO_ROOT");
     repoRoot = (envRoot && envRoot[0]) ? [NSString stringWithUTF8String:envRoot] : self.t3HomeDir;
   }
@@ -453,12 +466,14 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
   NSTask *task = [[NSTask alloc] init];
   task.executableURL = [NSURL fileURLWithPath:nodeBin];
-  if ([nodeBin isEqualToString:@"/usr/bin/env"]) {
+  if (useBundledNativeServer) {
+    task.arguments = @[ @"--bootstrap-fd", @"0" ];
+  } else if ([nodeBin isEqualToString:@"/usr/bin/env"]) {
     task.arguments = @[ @"node", serverEntry, @"--bootstrap-fd", @"0" ];
   } else {
     task.arguments = @[ serverEntry, @"--bootstrap-fd", @"0" ];
   }
-  task.currentDirectoryURL = [NSURL fileURLWithPath:repoRoot];
+  task.currentDirectoryURL = [NSURL fileURLWithPath:useBundledNativeServer ? self.t3HomeDir : repoRoot];
 
   NSMutableDictionary<NSString *, NSString *> *env =
       [[[NSProcessInfo processInfo] environment] mutableCopy];
