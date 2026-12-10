@@ -30,7 +30,15 @@ const desktopLoadsLoopbackAtom = Atom.family((environmentId: EnvironmentId) =>
   }).pipe(Atom.withLabel(`preview:desktop-loads-loopback:${environmentId}`)),
 );
 
+function isNativeWkWebViewHost(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean((window as unknown as { __T3_NATIVE_HOST__?: boolean }).__T3_NATIVE_HOST__)
+  );
+}
+
 export function previewRuntimeFor(environmentId: EnvironmentId): PreviewRuntime | undefined {
+  if (isNativeWkWebViewHost()) return "desktop";
   if (!readEnvironmentSupportsServerBrowser(environmentId)) return undefined;
   // Without its tunnel, another environment's tabs stream from it, as on the web.
   if (
@@ -77,7 +85,7 @@ export function rendersServerTabNatively(
   return (
     isElectron &&
     snapshot?.runtime === "server" &&
-    !snapshot.headless &&
+    (!snapshot.headless || isNativeWkWebViewHost()) &&
     primaryEnvironmentId !== null &&
     environmentId === primaryEnvironmentId
   );
