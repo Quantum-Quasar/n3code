@@ -50,4 +50,8 @@ node_modules/
 # pnpm content-addressable store; never belongs in the repo.
 .pnpm-store/
 
+# scriptc native desktop build outputs
+apps/desktop/core/.scriptc/
+apps/desktop/generated/
+
 /packages/ssh/.ssh-launcher-test-*/

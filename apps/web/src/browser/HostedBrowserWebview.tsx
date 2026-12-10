@@ -352,6 +352,103 @@ export function HostedBrowserWebview(props: {
     };
   }, [clientSettingsHydrated, fullDetail, runtimeTabId, serverDriven]);
 
+  const isNativeHost =
+    typeof window !== "undefined" &&
+    Boolean((window as unknown as { __T3_NATIVE_HOST__?: boolean }).__T3_NATIVE_HOST__);
+  const nativeInitialUrlSentRef = useRef<boolean>(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs native WKWebView child browser geometry to the macOS host
+  useEffect(() => {
+    if (!isNativeHost || !clientSettingsHydrated) return;
+    const syncFn = (
+      window as unknown as {
+        __t3NativeSyncPreviewRect?: (
+          tabId: string,
+          rect: {
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+            vw: number;
+            vh: number;
+            visible: boolean;
+          },
+          url?: string,
+        ) => Promise<unknown>;
+      }
+    ).__t3NativeSyncPreviewRect;
+    if (!syncFn) return;
+    const visible = active && lastRect !== null && lastRect.width > 1 && lastRect.height > 1;
+    const x = visible && lastRect ? lastRect.left + layout.viewportX : 0;
+    const y = visible && lastRect ? lastRect.top + layout.viewportY : 0;
+    const width = visible ? Math.max(1, layout.viewportWidth) : 1;
+    const height = visible ? Math.max(1, layout.viewportHeight) : 1;
+    const urlToLoad = !nativeInitialUrlSentRef.current ? initialSrc : undefined;
+    if (urlToLoad !== undefined) {
+      nativeInitialUrlSentRef.current = true;
+    }
+    void syncFn(
+      runtimeTabId,
+      {
+        x,
+        y,
+        width,
+        height,
+        vw: Math.max(1, windowSize.width),
+        vh: Math.max(1, windowSize.height),
+        visible,
+      },
+      urlToLoad,
+    );
+  }, [
+    isNativeHost,
+    clientSettingsHydrated,
+    active,
+    lastRect,
+    layout.viewportX,
+    layout.viewportY,
+    layout.viewportWidth,
+    layout.viewportHeight,
+    windowSize.width,
+    windowSize.height,
+    runtimeTabId,
+    initialSrc,
+  ]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hides native WKWebView child browser when unmounted
+  useEffect(() => {
+    if (!isNativeHost) return;
+    return () => {
+      const syncFn = (
+        window as unknown as {
+          __t3NativeSyncPreviewRect?: (
+            tabId: string,
+            rect: {
+              x: number;
+              y: number;
+              width: number;
+              height: number;
+              vw: number;
+              vh: number;
+              visible: boolean;
+            },
+          ) => Promise<unknown>;
+        }
+      ).__t3NativeSyncPreviewRect;
+      if (syncFn) {
+        void syncFn(runtimeTabId, {
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          vw: Math.max(1, window.innerWidth),
+          vh: Math.max(1, window.innerHeight),
+          visible: false,
+        });
+      }
+    };
+  }, [isNativeHost, runtimeTabId]);
+
   if (!clientSettingsHydrated || !config) return null;
 
   // This fixed wrapper sits outside the right panel shell, so it takes thumb presses itself.
@@ -416,44 +513,57 @@ export function HostedBrowserWebview(props: {
             transformStyle: viewportTransform && fullDetail ? "preserve-3d" : undefined,
           }}
         >
-          <webview
-            ref={setWebviewRef}
-            // Electron needs allowpopups at attachment. React drops boolean values for unknown attributes.
-            {...({ allowpopups: "true" } as unknown as { readonly allowpopups?: boolean })}
-            src={webviewGeneration === 0 ? initialSrc : recoverySrc}
-            partition={config.partition}
-            webpreferences={config.webPreferences}
-            {...(config.preloadUrl ? { preload: config.preloadUrl } : {})}
-            data-preview-tab={runtimeTabId}
-            data-preview-server-tab={tabId}
-            data-preview-viewport-mode={effectiveViewport._tag}
-            data-preview-viewport-key={browserViewportSettingKey(effectiveViewport)}
-            data-preview-css-width={
-              fittedSourceViewport
-                ? fittedSourceViewport.width
-                : effectiveViewport._tag === "fill"
-                  ? Math.max(1, Math.round(layout.viewportWidth / layoutZoomFactor))
-                  : effectiveViewport.width
-            }
-            data-preview-css-height={
-              fittedSourceViewport
-                ? fittedSourceViewport.height
-                : effectiveViewport._tag === "fill"
-                  ? Math.max(1, Math.round(layout.viewportHeight / layoutZoomFactor))
-                  : effectiveViewport.height
-            }
-            aria-hidden={active ? undefined : true}
-            className={cn(
-              "absolute top-0 left-0 flex overflow-hidden bg-white",
-              active && !layout.fillsPanel && "ring-1 ring-border/70 shadow-sm",
-            )}
-            style={{
-              width: layout.viewportWidth / layout.viewportScale,
-              height: layout.viewportHeight / layout.viewportScale,
-              transform: viewportTransform,
-              transformOrigin: "top left",
-            }}
-          />
+          {isNativeHost ? (
+            <div
+              data-preview-tab={runtimeTabId}
+              data-preview-server-tab={tabId}
+              data-native-wkwebview="true"
+              className="absolute top-0 left-0 bg-background"
+              style={{
+                width: layout.viewportWidth / layout.viewportScale,
+                height: layout.viewportHeight / layout.viewportScale,
+              }}
+            />
+          ) : (
+            <webview
+              ref={setWebviewRef}
+              // Electron needs allowpopups at attachment. React drops boolean values for unknown attributes.
+              {...({ allowpopups: "true" } as unknown as { readonly allowpopups?: boolean })}
+              src={webviewGeneration === 0 ? initialSrc : recoverySrc}
+              partition={config.partition}
+              webpreferences={config.webPreferences}
+              {...(config.preloadUrl ? { preload: config.preloadUrl } : {})}
+              data-preview-tab={runtimeTabId}
+              data-preview-server-tab={tabId}
+              data-preview-viewport-mode={effectiveViewport._tag}
+              data-preview-viewport-key={browserViewportSettingKey(effectiveViewport)}
+              data-preview-css-width={
+                fittedSourceViewport
+                  ? fittedSourceViewport.width
+                  : effectiveViewport._tag === "fill"
+                    ? Math.max(1, Math.round(layout.viewportWidth / layoutZoomFactor))
+                    : effectiveViewport.width
+              }
+              data-preview-css-height={
+                fittedSourceViewport
+                  ? fittedSourceViewport.height
+                  : effectiveViewport._tag === "fill"
+                    ? Math.max(1, Math.round(layout.viewportHeight / layoutZoomFactor))
+                    : effectiveViewport.height
+              }
+              aria-hidden={active ? undefined : true}
+              className={cn(
+                "absolute top-0 left-0 flex overflow-hidden bg-white",
+                active && !layout.fillsPanel && "ring-1 ring-border/70 shadow-sm",
+              )}
+              style={{
+                width: layout.viewportWidth / layout.viewportScale,
+                height: layout.viewportHeight / layout.viewportScale,
+                transform: viewportTransform,
+                transformOrigin: "top left",
+              }}
+            />
+          )}
         </div>
         {active && effectiveViewport._tag !== "fill" && !fittedSourceViewport ? (
           <>
