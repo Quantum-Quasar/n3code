@@ -56,3 +56,4 @@ apps/desktop/generated/
 
 /packages/ssh/.ssh-launcher-test-*/
 /.agents
+/.agent
