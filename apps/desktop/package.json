@@ -16,5 +16,5 @@
     "typecheck": "tsc -p core/tsconfig.json --noEmit",
     "test": "node --test scripts/verify.mjs"
   },
-  "productName": "T3 Code (Beta)"
+  "productName": "N3 Code (Beta)"
 }

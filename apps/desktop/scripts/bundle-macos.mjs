@@ -12,7 +12,7 @@ const desktopDir = NodePath.resolve(
 const repoRoot = NodePath.resolve(desktopDir, "../..");
 const distDir = NodePath.resolve(desktopDir, "dist");
 const binPath = NodePath.resolve(distDir, "t3-desktop");
-const appDir = NodePath.resolve(distDir, "T3Code.app");
+const appDir = NodePath.resolve(distDir, "N3Code.app");
 const macosDir = NodePath.resolve(appDir, "Contents/MacOS");
 const resDir = NodePath.resolve(appDir, "Contents/Resources");
 
@@ -24,7 +24,7 @@ NodeFS.rmSync(appDir, { recursive: true, force: true });
 NodeFS.mkdirSync(macosDir, { recursive: true });
 NodeFS.mkdirSync(resDir, { recursive: true });
 
-NodeFS.copyFileSync(binPath, NodePath.resolve(macosDir, "T3Code"));
+NodeFS.copyFileSync(binPath, NodePath.resolve(macosDir, "N3Code"));
 
 const previewGuestJs = NodePath.resolve(distDir, "preview-guest.js");
 if (NodeFS.existsSync(previewGuestJs)) {
@@ -90,11 +90,11 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleDisplayName</key><string>T3 Code</string>
-  <key>CFBundleExecutable</key><string>T3Code</string>
+  <key>CFBundleDisplayName</key><string>N3 Code</string>
+  <key>CFBundleExecutable</key><string>N3Code</string>
   <key>CFBundleIdentifier</key><string>com.t3tools.t3code.native</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>T3 Code</string>
+  <key>CFBundleName</key><string>N3 Code</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.15</string>
   <key>CFBundleVersion</key><string>0.1.15</string>

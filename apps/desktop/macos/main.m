@@ -274,19 +274,19 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
   // App menu
   NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
-  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"T3 Code"];
-  [appMenu addItemWithTitle:@"About T3 Code"
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"N3 Code"];
+  [appMenu addItemWithTitle:@"About N3 Code"
                      action:@selector(orderFrontStandardAboutPanel:)
               keyEquivalent:@""];
   [appMenu addItem:[NSMenuItem separatorItem]];
-  [appMenu addItemWithTitle:@"Hide T3 Code" action:@selector(hide:) keyEquivalent:@"h"];
+  [appMenu addItemWithTitle:@"Hide N3 Code" action:@selector(hide:) keyEquivalent:@"h"];
   NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others"
                                               action:@selector(hideOtherApplications:)
                                        keyEquivalent:@"h"];
   hideOthers.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
   [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
   [appMenu addItem:[NSMenuItem separatorItem]];
-  [appMenu addItemWithTitle:@"Quit T3 Code" action:@selector(terminate:) keyEquivalent:@"q"];
+  [appMenu addItemWithTitle:@"Quit N3 Code" action:@selector(terminate:) keyEquivalent:@"q"];
   appMenuItem.submenu = appMenu;
   [mainMenu addItem:appMenuItem];
 
@@ -532,7 +532,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
        "&subject_token=%@"
        "&subject_token_type=urn%%3At3%%3Aparams%%3Aoauth%%3Atoken-type%%3Aenvironment-bootstrap"
        "&requested_token_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Atoken-type%%3Aaccess_token"
-       "&client_label=T3+Code+Desktop"
+       "&client_label=N3+Code+Desktop"
        "&client_device_type=desktop",
       self.bootstrapToken];
   req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
@@ -877,7 +877,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"  };\n"
     @"  window.desktopBridge = {\n"
     @"    connectConfig: null,\n"
-    @"    getAppBranding: function(){ return { baseName: 'T3 Code', stageLabel: 'Beta', displayName: 'T3 Code (Beta)' }; },\n"
+    @"    getAppBranding: function(){ return { baseName: 'N3 Code', stageLabel: 'Beta', displayName: 'N3 Code (Beta)' }; },\n"
     @"    getRelayTelemetryEnabled: function(){ return false; },\n"
     @"    getPathForFile: function(f){ return (f && f.path) ? String(f.path) : ''; },\n"
     @"    getClientPlatform: function(){ return 'darwin'; },\n"
@@ -1050,7 +1050,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
                                             styleMask:style
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
-  self.window.title = @"T3 Code";
+  self.window.title = @"N3 Code";
   self.window.titleVisibility = NSWindowTitleHidden;
   self.window.titlebarAppearsTransparent = YES;
   self.window.movableByWindowBackground = NO;

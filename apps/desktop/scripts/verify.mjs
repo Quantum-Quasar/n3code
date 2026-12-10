@@ -13,7 +13,7 @@ const desktopDir = NodePath.resolve(
 );
 const repoRoot = NodePath.resolve(desktopDir, "../..");
 const desktopBin = NodePath.resolve(desktopDir, "dist/t3-desktop");
-const appDir = NodePath.resolve(desktopDir, "dist/T3Code.app");
+const appDir = NodePath.resolve(desktopDir, "dist/N3Code.app");
 const serverEntry = NodePath.resolve(repoRoot, "apps/server/dist/bin.mjs");
 
 NodeTest.test("desktop: zero Electron and zero node_modules dependencies in apps/desktop", () => {
@@ -49,7 +49,7 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "desktop: signed T3Code.app passes strict codesign",
+  "desktop: signed N3Code.app passes strict codesign",
   { skip: !NodeFS.existsSync(appDir) },
   () => {
     NodeChildProcess.execFileSync("codesign", ["-v", "--deep", "--strict", appDir], {

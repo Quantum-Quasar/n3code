@@ -10,7 +10,7 @@ const desktopDir = NodePath.resolve(
 );
 const repoRoot = NodePath.resolve(desktopDir, "../..");
 const serverEntry = NodePath.resolve(repoRoot, "apps/server/dist/bin.mjs");
-const appBin = NodePath.resolve(desktopDir, "dist/T3Code.app/Contents/MacOS/T3Code");
+const appBin = NodePath.resolve(desktopDir, "dist/N3Code.app/Contents/MacOS/N3Code");
 
 if (!NodeFS.existsSync(serverEntry)) {
   console.log("[desktop:start] building apps/server first...");

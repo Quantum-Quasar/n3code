@@ -10,7 +10,7 @@ const desktopDir = NodePath.resolve(
 );
 const repoRoot = NodePath.resolve(desktopDir, "../..");
 const serverEntry = NodePath.resolve(repoRoot, "apps/server/dist/bin.mjs");
-const appBin = NodePath.resolve(desktopDir, "dist/T3Code.app/Contents/MacOS/T3Code");
+const appBin = NodePath.resolve(desktopDir, "dist/N3Code.app/Contents/MacOS/N3Code");
 const devUrl = process.env.VITE_DEV_SERVER_URL?.trim() || process.env.T3CODE_DEV_URL?.trim() || "";
 
 if (!NodeFS.existsSync(serverEntry)) {
