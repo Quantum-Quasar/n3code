@@ -118,6 +118,8 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Registry agent ID", msg("Registry agent ID")],
   ["Executable override", msg("Executable override")],
   ["Authentication method", msg("Authentication method")],
+  ["Model name regex", msg("Model name regex")],
+  ["Model name replacement", msg("Model name replacement")],
   ["Server URL", msg("Server URL")],
   ["Server password", msg("Server password")],
   ["Access token", msg("Access token")],
@@ -199,6 +201,23 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
       "Optional ACP authentication method ID. By default, the first agent-managed method is selected.",
     ),
   ],
+  [
+    "Optional regex matched against discovered model names to rewrite them in the UI (model IDs stay unchanged). Supports plain patterns or /pattern/flags.",
+    msg(
+      "Optional regex matched against discovered model names to rewrite them in the UI (model IDs stay unchanged). Supports plain patterns or /pattern/flags.",
+    ),
+  ],
+  [
+    "Replacement text for matches of Model name regex (supports $1, $2 capture groups). Leave empty to strip matched text.",
+    msg(
+      "Replacement text for matches of Model name regex (supports $1, $2 capture groups). Leave empty to strip matched text.",
+    ),
+  ],
+  [
+    "e.g. ^Fireworks:\\s*accounts/fireworks/models/",
+    msg("e.g. ^Fireworks:\\s*accounts/fireworks/models/"),
+  ],
+  ["Leave empty to strip", msg("Leave empty to strip")],
   [
     "Path to the fx binary. All fx instances on this machine share its fx login.",
     msg("Path to the fx binary. All fx instances on this machine share its fx login."),
@@ -322,7 +341,15 @@ export function deriveProviderSettingsFields(
       ) {
         return [];
       }
-      if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
+      if (
+        isLocalAcp &&
+        key !== "source" &&
+        key !== "commandPath" &&
+        key !== "modelNamePattern" &&
+        key !== "modelNameReplacement"
+      ) {
+        return [];
+      }
 
       const annotatedTitle = readFieldAnnotationString(fieldSchema, "title");
       const annotatedDescription = readFieldAnnotationString(fieldSchema, "description");
