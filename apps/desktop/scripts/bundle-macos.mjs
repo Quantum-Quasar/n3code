@@ -26,6 +26,11 @@ NodeFS.mkdirSync(resDir, { recursive: true });
 
 NodeFS.copyFileSync(binPath, NodePath.resolve(macosDir, "T3Code"));
 
+const previewGuestJs = NodePath.resolve(distDir, "preview-guest.js");
+if (NodeFS.existsSync(previewGuestJs)) {
+  NodeFS.copyFileSync(previewGuestJs, NodePath.resolve(resDir, "preview-guest.js"));
+}
+
 // Record repo root + node path hints so Finder launch always finds the real apps/server
 NodeFS.writeFileSync(
   NodePath.resolve(resDir, "runtime-paths.json"),

@@ -15,6 +15,7 @@ import { usePreviewBridge } from "~/components/preview/usePreviewBridge";
 import { useThreadPreviewState } from "~/previewStateStore";
 import { useClientSettingsHydrated } from "~/hooks/useSettings";
 import { useViewportSize } from "~/hooks/useViewportSize";
+import { observeResize } from "~/lib/observeResize";
 import { cn, isMacPlatform } from "~/lib/utils";
 
 import {
@@ -355,9 +356,10 @@ export function HostedBrowserWebview(props: {
   const isNativeHost =
     typeof window !== "undefined" &&
     Boolean((window as unknown as { __T3_NATIVE_HOST__?: boolean }).__T3_NATIVE_HOST__);
+  const nativePlaceholderRef = useRef<HTMLDivElement | null>(null);
   const nativeInitialUrlSentRef = useRef<boolean>(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs native WKWebView child browser geometry to the macOS host
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- 60fps geometry lockstep and modal/popover auto-hide for native child WKWebView
   useEffect(() => {
     if (!isNativeHost || !clientSettingsHydrated) return;
     const syncFn = (
@@ -378,76 +380,104 @@ export function HostedBrowserWebview(props: {
       }
     ).__t3NativeSyncPreviewRect;
     if (!syncFn) return;
-    const visible = active && lastRect !== null && lastRect.width > 1 && lastRect.height > 1;
-    const x = visible && lastRect ? lastRect.left + layout.viewportX : 0;
-    const y = visible && lastRect ? lastRect.top + layout.viewportY : 0;
-    const width = visible ? Math.max(1, layout.viewportWidth) : 1;
-    const height = visible ? Math.max(1, layout.viewportHeight) : 1;
-    const urlToLoad = !nativeInitialUrlSentRef.current ? initialSrc : undefined;
-    if (urlToLoad !== undefined) {
-      nativeInitialUrlSentRef.current = true;
-    }
-    void syncFn(
-      runtimeTabId,
-      {
-        x,
-        y,
-        width,
-        height,
-        vw: Math.max(1, windowSize.width),
-        vh: Math.max(1, windowSize.height),
-        visible,
-      },
-      urlToLoad,
-    );
-  }, [
-    isNativeHost,
-    clientSettingsHydrated,
-    active,
-    lastRect,
-    layout.viewportX,
-    layout.viewportY,
-    layout.viewportWidth,
-    layout.viewportHeight,
-    windowSize.width,
-    windowSize.height,
-    runtimeTabId,
-    initialSrc,
-  ]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hides native WKWebView child browser when unmounted
-  useEffect(() => {
-    if (!isNativeHost) return;
-    return () => {
-      const syncFn = (
-        window as unknown as {
-          __t3NativeSyncPreviewRect?: (
-            tabId: string,
-            rect: {
-              x: number;
-              y: number;
-              width: number;
-              height: number;
-              vw: number;
-              vh: number;
-              visible: boolean;
-            },
-          ) => Promise<unknown>;
+    let disposed = false;
+    let lastKey = "";
+
+    const isObscuredByOverlay = (rect: DOMRect): boolean => {
+      if (document.querySelector('[aria-modal="true"]') !== null) return true;
+      const overlays = document.querySelectorAll(
+        '[data-slot="dialog-popup"], [data-slot="popover-popup"], [data-slot="menu-popup"], [data-slot="select-popup"], [role="dialog"], [role="menu"], [role="listbox"]',
+      );
+      for (const el of overlays) {
+        const or = el.getBoundingClientRect();
+        if (or.width < 2 || or.height < 2) continue;
+        if (
+          or.left < rect.right &&
+          or.right > rect.left &&
+          or.top < rect.bottom &&
+          or.bottom > rect.top
+        ) {
+          return true;
         }
-      ).__t3NativeSyncPreviewRect;
-      if (syncFn) {
-        void syncFn(runtimeTabId, {
-          x: 0,
-          y: 0,
-          width: 1,
-          height: 1,
-          vw: Math.max(1, window.innerWidth),
-          vh: Math.max(1, window.innerHeight),
-          visible: false,
-        });
       }
+      return false;
     };
-  }, [isNativeHost, runtimeTabId]);
+
+    const syncBounds = (force = false) => {
+      if (disposed) return;
+      const el = nativePlaceholderRef.current;
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      let x = 0;
+      let y = 0;
+      let width = 1;
+      let height = 1;
+      let visible = false;
+      if (active && el && el.isConnected) {
+        const r = el.getBoundingClientRect();
+        const rw = Math.max(0, Math.round(r.width * 2) / 2);
+        const rh = Math.max(0, Math.round(r.height * 2) / 2);
+        const rx = Math.round(r.left * 2) / 2;
+        const ry = Math.round(r.top * 2) / 2;
+        if (
+          rw >= 2 &&
+          rh >= 2 &&
+          r.right > 0 &&
+          r.bottom > 0 &&
+          r.left < vw &&
+          r.top < vh &&
+          !isObscuredByOverlay(r)
+        ) {
+          x = rx;
+          y = ry;
+          width = rw;
+          height = rh;
+          visible = true;
+        }
+      }
+      const urlToLoad = !nativeInitialUrlSentRef.current ? initialSrc : undefined;
+      const key = `${x},${y},${width},${height},${vw},${vh},${visible ? 1 : 0}`;
+      if (nativeInitialUrlSentRef.current && !force && key === lastKey) return;
+      nativeInitialUrlSentRef.current = true;
+      lastKey = key;
+      void syncFn(runtimeTabId, { x, y, width, height, vw, vh, visible }, urlToLoad);
+    };
+
+    syncBounds(true);
+
+    let rafId = 0;
+    const tick = () => {
+      if (disposed) return;
+      syncBounds();
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    const stopResize = nativePlaceholderRef.current
+      ? observeResize(nativePlaceholderRef.current, () => syncBounds())
+      : null;
+    const onResizeOrScroll = () => syncBounds();
+    window.addEventListener("resize", onResizeOrScroll);
+    window.addEventListener("scroll", onResizeOrScroll, true);
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      stopResize?.();
+      window.removeEventListener("resize", onResizeOrScroll);
+      window.removeEventListener("scroll", onResizeOrScroll, true);
+      void syncFn(runtimeTabId, {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        vw: Math.max(1, window.innerWidth),
+        vh: Math.max(1, window.innerHeight),
+        visible: false,
+      });
+    };
+  }, [isNativeHost, clientSettingsHydrated, runtimeTabId, active, initialSrc]);
 
   if (!clientSettingsHydrated || !config) return null;
 
@@ -515,6 +545,7 @@ export function HostedBrowserWebview(props: {
         >
           {isNativeHost ? (
             <div
+              ref={nativePlaceholderRef}
               data-preview-tab={runtimeTabId}
               data-preview-server-tab={tabId}
               data-native-wkwebview="true"

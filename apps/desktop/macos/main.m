@@ -154,11 +154,65 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
   return [parts componentsJoinedByString:@":"];
 }
 
+static NSString *loadPreviewGuestScript(NSDictionary *hints) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+  NSString *resPath = [[NSBundle mainBundle] resourcePath];
+  if (resPath.length > 0) {
+    [candidates addObject:[resPath stringByAppendingPathComponent:@"preview-guest.js"]];
+  }
+  NSString *repoRoot = hints[@"repoRoot"];
+  if ([repoRoot isKindOfClass:[NSString class]] && repoRoot.length > 0) {
+    [candidates addObject:[repoRoot stringByAppendingPathComponent:@"apps/desktop/dist/preview-guest.js"]];
+  }
+  NSString *execDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+  [candidates addObject:[[execDir stringByAppendingPathComponent:@"preview-guest.js"] stringByStandardizingPath]];
+  [candidates addObject:[[execDir stringByAppendingPathComponent:@"../../../preview-guest.js"] stringByStandardizingPath]];
+
+  for (NSString *c in candidates) {
+    if (c.length > 0 && [fm fileExistsAtPath:c]) {
+      NSString *src = [NSString stringWithContentsOfFile:c encoding:NSUTF8StringEncoding error:nil];
+      if (src.length > 0) return src;
+    }
+  }
+  return nil;
+}
+
+static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUInteger *outH) {
+  if (!image) return nil;
+  CGImageRef cgImg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+  if (!cgImg) return nil;
+  size_t w = CGImageGetWidth(cgImg);
+  size_t h = CGImageGetHeight(cgImg);
+  if (w == 0 || h == 0) return nil;
+
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(
+      NULL, w, h, 8, w * 4, cs,
+      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGColorSpaceRelease(cs);
+  if (!ctx) return nil;
+
+  CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+  CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h));
+  CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
+  CGImageRef flat = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  if (!flat) return nil;
+
+  NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:flat];
+  CGImageRelease(flat);
+  if (outW) *outW = (NSUInteger)w;
+  if (outH) *outH = (NSUInteger)h;
+  return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
 /* ── Child WKWebView Container Record ───────────────────────────────────── */
 
 @interface ChildWebViewRecord : NSObject
 @property (strong) NSView *container;
 @property (strong) WKWebView *webView;
+@property (assign) BOOL audioMuted;
 @end
 
 @implementation ChildWebViewRecord
@@ -183,6 +237,13 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
 @property (strong) NSWindow *window;
 @property (strong) T3WebView *webView;
 @property (strong) NSMutableDictionary<NSString *, ChildWebViewRecord *> *childWebViews;
+@property (strong) NSMutableDictionary<NSString *, NSNumber *> *pendingPickReqIds;
+@property (strong) NSMutableDictionary<NSString *, NSNumber *> *annotationSendEnabled;
+@property (strong) NSMutableDictionary<NSString *, NSString *> *artifactPaths;
+@property (strong) NSMutableDictionary<NSString *, NSNumber *> *findOrdinals;
+@property (copy) NSDictionary *annotationTheme;
+@property (copy) NSString *previewGuestScript;
+@property (assign) NSInteger pointerSeq;
 @property (strong) NSTask *serverTask;
 @property (assign) uint16_t serverPort;
 @property (assign) BOOL isFullscreen;
@@ -541,6 +602,11 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"  var reqSeq = 1;\n"
     @"  var pending = new Map();\n"
     @"  var stateListeners = new Set();\n"
+    @"  var pointerListeners = new Set();\n"
+    @"  var openLinkListeners = new Set();\n"
+    @"  var findResultListeners = new Set();\n"
+    @"  var voiceListeners = new Set();\n"
+    @"  var recordingInputListeners = new Set();\n"
     @"  var fullscreenListeners = new Set();\n"
     @"  var isWindowFullscreen = false;\n"
     @"  var tabStates = new Map();\n"
@@ -590,6 +656,26 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"      fullscreenListeners.forEach(function(fn){ try { fn(isWindowFullscreen); } catch(e){} });\n"
     @"      return;\n"
     @"    }\n"
+    @"    if (evt.type === 'preview:pointer' && evt.data) {\n"
+    @"      pointerListeners.forEach(function(fn){ try { fn(evt.data); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'preview:openLink' && evt.data) {\n"
+    @"      openLinkListeners.forEach(function(fn){ try { fn(evt.data); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'preview:findResult' && evt.data) {\n"
+    @"      findResultListeners.forEach(function(fn){ try { fn(evt.data); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'preview:voice' && evt.data) {\n"
+    @"      voiceListeners.forEach(function(fn){ try { fn(evt.data.tabId, evt.data.event); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'preview:recordingInput' && evt.data) {\n"
+    @"      recordingInputListeners.forEach(function(fn){ try { fn(evt.data); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
     @"    if (evt.type !== 'webview:state' || !evt.data) return;\n"
     @"    var d = evt.data;\n"
     @"    var tabId = String(d.id || 'default');\n"
@@ -606,18 +692,39 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"    } else {\n"
     @"      navStatus = { kind: 'Success', url: url, title: title };\n"
     @"    }\n"
-    @"    emitTabState(tabId, Object.assign({}, prev, {\n"
+    @"    var next = Object.assign({}, prev, {\n"
     @"      navStatus: navStatus,\n"
     @"      canGoBack: Boolean(d.canGoBack),\n"
     @"      canGoForward: Boolean(d.canGoForward),\n"
     @"      updatedAt: new Date().toISOString()\n"
-    @"    }));\n"
+    @"    });\n"
+    @"    if (d.favicon && d.favicon.dataUrl) next.favicon = d.favicon;\n"
+    @"    emitTabState(tabId, next);\n"
     @"  };\n"
     @"  window.__t3NativeSyncPreviewRect = function(tabId, rect, initialUrl){\n"
     @"    var payload = { id: tabId, rect: rect };\n"
     @"    if (initialUrl && initialUrl !== 'about:blank') payload.url = initialUrl;\n"
     @"    return invokeNative('webview.open', JSON.stringify(payload));\n"
     @"  };\n"
+    @"  window.__t3NativeEvalPreview = async function(tabId, script){\n"
+    @"    var r = await invokeNative('webview.eval', JSON.stringify({ id: tabId, script: String(script || '') }));\n"
+    @"    if (!r || !r.ok) throw new Error((r && r.error) || 'eval failed');\n"
+    @"    return r.result || '';\n"
+    @"  };\n"
+    @"  function base64ToUint8Array(b64){\n"
+    @"    var bin = atob(b64 || '');\n"
+    @"    var out = new Uint8Array(bin.length);\n"
+    @"    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);\n"
+    @"    return out;\n"
+    @"  }\n"
+    @"  function uint8ArrayToBase64(bytes){\n"
+    @"    var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);\n"
+    @"    var chunks = [];\n"
+    @"    for (var i = 0; i < arr.length; i += 8192) {\n"
+    @"      chunks.push(String.fromCharCode.apply(null, Array.prototype.slice.call(arr, i, i + 8192)));\n"
+    @"    }\n"
+    @"    return btoa(chunks.join(''));\n"
+    @"  }\n"
     @"  var preview = {\n"
     @"    setForwardedShortcuts: async function(){},\n"
     @"    createTab: async function(tabId){ emitTabState(tabId, defaultTabState(tabId)); },\n"
@@ -655,16 +762,28 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"      await invokeNative('webview.control', JSON.stringify({ id: tabId, action: 'zoom', zoomFactor: n }));\n"
     @"      emitTabState(tabId, Object.assign({}, prev, { zoomFactor: n, updatedAt: new Date().toISOString() }));\n"
     @"    },\n"
-    @"    setColorScheme: async function(tabId, cs){ var prev = defaultTabState(tabId); emitTabState(tabId, Object.assign({}, prev, { colorScheme: cs, updatedAt: new Date().toISOString() })); },\n"
-    @"    setAudioMuted: async function(tabId, muted){ var prev = defaultTabState(tabId); emitTabState(tabId, Object.assign({}, prev, { audioMuted: Boolean(muted), updatedAt: new Date().toISOString() })); },\n"
-    @"    findInPage: async function(){},\n"
-    @"    stopFindInPage: async function(){},\n"
+    @"    setColorScheme: async function(tabId, cs){\n"
+    @"      var prev = defaultTabState(tabId);\n"
+    @"      await invokeNative('webview.control', JSON.stringify({ id: tabId, action: 'colorScheme', colorScheme: cs }));\n"
+    @"      emitTabState(tabId, Object.assign({}, prev, { colorScheme: cs, updatedAt: new Date().toISOString() }));\n"
+    @"    },\n"
+    @"    setAudioMuted: async function(tabId, muted){\n"
+    @"      var prev = defaultTabState(tabId);\n"
+    @"      await invokeNative('webview.control', JSON.stringify({ id: tabId, action: 'audioMuted', muted: Boolean(muted) }));\n"
+    @"      emitTabState(tabId, Object.assign({}, prev, { audioMuted: Boolean(muted), updatedAt: new Date().toISOString() }));\n"
+    @"    },\n"
+    @"    findInPage: async function(tabId, text, options){\n"
+    @"      await invokeNative('preview.findInPage', JSON.stringify({ tabId: tabId, text: String(text || ''), options: options || { forward: true, newSession: true } }));\n"
+    @"    },\n"
+    @"    stopFindInPage: async function(tabId){\n"
+    @"      await invokeNative('preview.stopFindInPage', String(tabId || ''));\n"
+    @"    },\n"
     @"    setShown: async function(tabId, shown){ await invokeNative('webview.control', JSON.stringify({ id: tabId, action: 'shown', visible: Boolean(shown) })); },\n"
     @"    setCaptureDrawn: async function(){},\n"
-    @"    openDevTools: async function(){},\n"
-    @"    clearCookies: async function(){},\n"
-    @"    clearCache: async function(){},\n"
-    @"    getPreviewConfig: async function(){ return { partition: 'persist:t3-native', webPreferences: '', preloadUrl: null }; },\n"
+    @"    openDevTools: async function(tabId){ await invokeNative('webview.control', JSON.stringify({ id: tabId, action: 'devtools' })); },\n"
+    @"    clearCookies: async function(){ await invokeNative('preview.clearCookies', ''); },\n"
+    @"    clearCache: async function(){ await invokeNative('preview.clearCache', ''); },\n"
+    @"    getPreviewConfig: async function(){ return { partition: 'persist:t3-native', webPreferences: '', preloadUrl: 'wkwebview://t3-preview-guest' }; },\n"
     @"    onTunnelAccessRequest: noopUnsub,\n"
     @"    resolveTunnelAccess: async function(){},\n"
     @"    forwardPort: async function(envId, port){ return { environmentId: envId, remotePort: port, localPort: port, url: 'http://127.0.0.1:' + port }; },\n"
@@ -674,21 +793,41 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"    onPortForwards: noopUnsub,\n"
     @"    listBrowserImportSources: async function(){ return []; },\n"
     @"    importBrowserCookies: async function(){ return { importedCount: 0, skippedCount: 0 }; },\n"
-    @"    setAnnotationTheme: async function(){},\n"
-    @"    setAnnotationSendEnabled: async function(){},\n"
-    @"    annotationVoice: { onEvent: noopUnsub, update: async function(){} },\n"
-    @"    pickElement: async function(){ return null; },\n"
-    @"    cancelPickElement: async function(){},\n"
-    @"    captureScreenshot: async function(){ return { _tag: 'PreviewCaptureFailure', reason: 'unsupported', message: 'Native WKWebView capture' }; },\n"
-    @"    revealArtifact: async function(){},\n"
-    @"    copyArtifactToClipboard: async function(){},\n"
-    @"    readArtifact: async function(){ return new Uint8Array(); },\n"
+    @"    setAnnotationTheme: async function(theme){ await invokeNative('preview.setAnnotationTheme', JSON.stringify(theme || null)); },\n"
+    @"    setAnnotationSendEnabled: async function(tabId, enabled){ await invokeNative('preview.setAnnotationSendEnabled', JSON.stringify({ tabId: tabId, enabled: Boolean(enabled) })); },\n"
+    @"    annotationVoice: {\n"
+    @"      onEvent: function(fn){ voiceListeners.add(fn); return function(){ voiceListeners.delete(fn); }; },\n"
+    @"      update: async function(state){ await invokeNative('preview.updateAnnotationVoice', JSON.stringify(state || null)); }\n"
+    @"    },\n"
+    @"    pickElement: async function(tabId, voice){\n"
+    @"      var r = await invokeNative('preview.pickElement', JSON.stringify({ tabId: tabId, voice: voice || null }));\n"
+    @"      if (!r || !r.ok) throw new Error((r && r.error) || 'Element picker unavailable');\n"
+    @"      return r.result || null;\n"
+    @"    },\n"
+    @"    cancelPickElement: async function(tabId){ await invokeNative('preview.cancelPickElement', String(tabId || '')); },\n"
+    @"    captureScreenshot: async function(tabId){\n"
+    @"      var r = await invokeNative('preview.captureScreenshot', String(tabId || ''));\n"
+    @"      if (r && r.ok && r.result) return r.result;\n"
+    @"      return { _tag: 'PreviewCaptureFailure', reason: 'capture-failed', message: (r && r.error) || 'Capture failed' };\n"
+    @"    },\n"
+    @"    revealArtifact: async function(path){ await invokeNative('preview.revealArtifact', String(path || '')); },\n"
+    @"    copyArtifactToClipboard: async function(path){ await invokeNative('preview.copyArtifactToClipboard', String(path || '')); },\n"
+    @"    readArtifact: async function(artifactId, maxBytes){\n"
+    @"      var r = await invokeNative('preview.readArtifact', JSON.stringify({ artifactId: artifactId, maxBytes: Number(maxBytes || 26214400) }));\n"
+    @"      if (!r || !r.ok) throw new Error((r && r.error) || 'Failed to read artifact');\n"
+    @"      return base64ToUint8Array(r.result || '');\n"
+    @"    },\n"
     @"    pictureInPicture: { open: async function(){}, close: async function(){} },\n"
-    @"    recording: { onInput: noopUnsub, startScreencast: async function(){}, stopScreencast: async function(){}, save: async function(){ return { id: '', path: '', mimeType: 'video/webm', sizeBytes: 0 }; } },\n"
+    @"    recording: {\n"
+    @"      onInput: function(fn){ recordingInputListeners.add(fn); return function(){ recordingInputListeners.delete(fn); }; },\n"
+    @"      startScreencast: async function(){},\n"
+    @"      stopScreencast: async function(){},\n"
+    @"      save: async function(){ return { id: '', path: '', mimeType: 'video/webm', sizeBytes: 0 }; }\n"
+    @"    },\n"
     @"    onStateChange: function(fn){ stateListeners.add(fn); return function(){ stateListeners.delete(fn); }; },\n"
-    @"    onPointerEvent: noopUnsub,\n"
-    @"    onOpenLink: noopUnsub,\n"
-    @"    onFindResult: noopUnsub\n"
+    @"    onPointerEvent: function(fn){ pointerListeners.add(fn); return function(){ pointerListeners.delete(fn); }; },\n"
+    @"    onOpenLink: function(fn){ openLinkListeners.add(fn); return function(){ openLinkListeners.delete(fn); }; },\n"
+    @"    onFindResult: function(fn){ findResultListeners.add(fn); return function(){ findResultListeners.delete(fn); }; }\n"
     @"  };\n"
     @"  var httpBaseUrl = %@;\n"
     @"  var defaultUpdateState = {\n"
@@ -811,7 +950,7 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     @"    startFileDrag: async function(){ return false; },\n"
     @"    openExternal: async function(url){ var r = await invokeNative('shell.openExternal', String(url || '')); return Boolean(r && r.ok); },\n"
     @"    readMedia: async function(){ return null; },\n"
-    @"    writeClipboardPng: async function(){},\n"
+    @"    writeClipboardPng: async function(png){ await invokeNative('clipboard.writePng', uint8ArrayToBase64(png)); },\n"
     @"    openSystemSettings: async function(){ return false; },\n"
     @"    checkSystemPermission: async function(){ return true; },\n"
     @"    probeRemoteEditors: async function(){ return ['vscode', 'cursor', 'zed']; },\n"
@@ -870,7 +1009,14 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   self.childWebViews = [NSMutableDictionary dictionary];
+  self.pendingPickReqIds = [NSMutableDictionary dictionary];
+  self.annotationSendEnabled = [NSMutableDictionary dictionary];
+  self.artifactPaths = [NSMutableDictionary dictionary];
+  self.findOrdinals = [NSMutableDictionary dictionary];
   self.t3HomeDir = resolveT3HomeDir();
+  self.previewGuestScript = loadPreviewGuestScript(loadRuntimeHints());
+  [self hostLog:[NSString stringWithFormat:@"preview-guest.js loaded (%lu bytes)",
+                          (unsigned long)self.previewGuestScript.length]];
   [self setupMainMenu];
 
   const char *devUrlEnv = getenv("T3CODE_DEV_URL") ?: getenv("VITE_DEV_SERVER_URL");
@@ -1012,10 +1158,55 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
              }];
 }
 
+- (void)sendToChild:(NSString *)tabId channel:(NSString *)channel args:(NSArray *)args {
+  ChildWebViewRecord *rec = self.childWebViews[tabId];
+  if (!rec || !rec.webView) return;
+  NSMutableArray *all = [NSMutableArray arrayWithObject:channel ?: @""];
+  if (args) [all addObjectsFromArray:args];
+  NSData *json = [NSJSONSerialization dataWithJSONObject:all options:0 error:nil];
+  if (!json) return;
+  NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+  NSString *js = [NSString stringWithFormat:@"window.__t3GuestReceive && window.__t3GuestReceive.apply(null, %@);", str];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [rec.webView evaluateJavaScript:js completionHandler:nil];
+  });
+}
+
+- (void)cancelPendingPickForTab:(NSString *)tabId sendCancel:(BOOL)sendCancel {
+  NSNumber *reqId = self.pendingPickReqIds[tabId];
+  if (reqId) {
+    [self.pendingPickReqIds removeObjectForKey:tabId];
+    [self sendReply:@{ @"id": reqId, @"ok": @YES, @"result": [NSNull null] }];
+  }
+  if (sendCancel) {
+    [self sendToChild:tabId channel:@"preview:cancel-pick" args:@[]];
+  }
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+  (void)configuration;
+  (void)windowFeatures;
+  NSString *wvId = [self idForChildWebView:webView];
+  NSString *url = navigationAction.request.URL.absoluteString ?: @"";
+  if (wvId && url.length > 0) {
+    BOOL bg = (navigationAction.modifierFlags & NSEventModifierFlagCommand) != 0;
+    [self emitEvent:@"preview:openLink" data:@{ @"tabId": wvId, @"url": url, @"background": @(bg) }];
+  } else if (url.length > 0) {
+    [[NSWorkspace sharedWorkspace] openURL:navigationAction.request.URL];
+  }
+  return nil;
+}
+
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
   (void)navigation;
   NSString *wvId = [self idForChildWebView:webView];
-  if (wvId) [self emitChildState:webView id:wvId loading:YES];
+  if (wvId) {
+    [self cancelPendingPickForTab:wvId sendCancel:NO];
+    [self emitChildState:webView id:wvId loading:YES];
+  }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -1025,7 +1216,20 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     return;
   }
   NSString *wvId = [self idForChildWebView:webView];
-  if (wvId) [self emitChildState:webView id:wvId loading:NO];
+  if (!wvId) return;
+  [self emitChildState:webView id:wvId loading:NO];
+  ChildWebViewRecord *rec = self.childWebViews[wvId];
+  if (rec && rec.audioMuted) {
+    [webView evaluateJavaScript:@"document.querySelectorAll('audio,video').forEach(function(m){m.muted=true;});"
+              completionHandler:nil];
+  }
+  if (self.annotationTheme) {
+    [self sendToChild:wvId channel:@"preview:annotation-theme" args:@[ self.annotationTheme ]];
+  }
+  NSNumber *sendEn = self.annotationSendEnabled[wvId];
+  if (sendEn) {
+    [self sendToChild:wvId channel:@"preview:annotation-send-enabled" args:@[ sendEn ]];
+  }
 }
 
 - (void)webView:(WKWebView *)webView
@@ -1080,10 +1284,23 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
     container.layer.zPosition = 100.0;
     container.layer.cornerRadius = 6.0;
     container.layer.masksToBounds = YES;
+    container.autoresizingMask = NSViewNotSizable;
 
     WKWebViewConfiguration *childCfg = [[WKWebViewConfiguration alloc] init];
+    childCfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    WKUserContentController *childUcc = childCfg.userContentController;
+    [childUcc addScriptMessageHandler:self name:@"t3Guest"];
+    if (self.previewGuestScript.length > 0) {
+      WKUserScript *guestScript = [[WKUserScript alloc]
+            initWithSource:self.previewGuestScript
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:YES];
+      [childUcc addUserScript:guestScript];
+    }
+
     WKWebView *child = [[WKWebView alloc] initWithFrame:container.bounds configuration:childCfg];
     child.navigationDelegate = self;
+    child.UIDelegate = self;
     if (@available(macOS 13.3, *)) {
       child.inspectable = YES;
     }
@@ -1139,6 +1356,27 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
   } else if ([action isEqualToString:@"zoom"]) {
     double z = [params[@"zoomFactor"] doubleValue];
     if (z >= 0.25 && z <= 5.0) rec.webView.pageZoom = z;
+  } else if ([action isEqualToString:@"colorScheme"]) {
+    NSString *cs = params[@"colorScheme"] ?: @"system";
+    if ([cs isEqualToString:@"dark"]) {
+      rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else if ([cs isEqualToString:@"light"]) {
+      rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    } else {
+      rec.webView.appearance = nil;
+    }
+  } else if ([action isEqualToString:@"audioMuted"]) {
+    BOOL muted = [params[@"muted"] boolValue];
+    rec.audioMuted = muted;
+    NSString *js = muted
+        ? @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=true;});"
+        : @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=false;});";
+    [rec.webView evaluateJavaScript:js completionHandler:nil];
+  } else if ([action isEqualToString:@"devtools"]) {
+    if (@available(macOS 13.3, *)) {
+      rec.webView.inspectable = YES;
+    }
+    [self emitChildState:rec.webView id:wvId loading:rec.webView.isLoading];
   } else if ([action isEqualToString:@"navigate"]) {
     NSString *urlStr = params[@"url"] ?: @"";
     NSURL *target = [NSURL URLWithString:urlStr];
@@ -1147,10 +1385,138 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
 }
 
 - (void)closeChildWebView:(NSString *)wvId {
-  ChildWebViewRecord *rec = self.childWebViews[wvId ?: @"default"];
+  NSString *key = wvId ?: @"default";
+  [self cancelPendingPickForTab:key sendCancel:NO];
+  ChildWebViewRecord *rec = self.childWebViews[key];
   if (rec) {
+    [rec.webView.configuration.userContentController removeScriptMessageHandlerForName:@"t3Guest"];
     [rec.container removeFromSuperview];
-    [self.childWebViews removeObjectForKey:wvId ?: @"default"];
+    [self.childWebViews removeObjectForKey:key];
+  }
+}
+
+- (void)handleGuestMessage:(WKScriptMessage *)message {
+  NSString *tabId = [self idForChildWebView:message.webView];
+  if (!tabId || ![message.body isKindOfClass:[NSString class]]) return;
+  NSData *raw = [(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding];
+  NSDictionary *msg = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+  if (![msg isKindOfClass:[NSDictionary class]]) return;
+
+  NSString *channel = msg[@"channel"] ?: @"";
+  NSArray *args = [msg[@"args"] isKindOfClass:[NSArray class]] ? msg[@"args"] : @[];
+
+  if ([channel isEqualToString:@"preview:pointer-down"]) {
+    self.pointerSeq += 1;
+    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+    [self emitEvent:@"preview:pointer"
+               data:@{
+                 @"tabId": tabId,
+                 @"phase": @"click",
+                 @"x": @0,
+                 @"y": @0,
+                 @"sequence": @(self.pointerSeq),
+                 @"createdAt": [iso stringFromDate:[NSDate date]],
+               }];
+  } else if ([channel isEqualToString:@"preview:human-input"]) {
+    NSDictionary *info = (args.count > 0 && [args[0] isKindOfClass:[NSDictionary class]]) ? args[0] : nil;
+    if (info && [info[@"kind"] isEqualToString:@"pointer"]) {
+      self.pointerSeq += 1;
+      NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+      [self emitEvent:@"preview:pointer"
+                 data:@{
+                   @"tabId": tabId,
+                   @"phase": @"click",
+                   @"x": info[@"x"] ?: @0,
+                   @"y": info[@"y"] ?: @0,
+                   @"sequence": @(self.pointerSeq),
+                   @"createdAt": [iso stringFromDate:[NSDate date]],
+                 }];
+    }
+  } else if ([channel isEqualToString:@"preview:thumb-press"]) {
+    NSString *dir = (args.count > 0 && [args[0] isKindOfClass:[NSString class]]) ? args[0] : @"";
+    if ([dir isEqualToString:@"back"] && message.webView.canGoBack) [message.webView goBack];
+    else if ([dir isEqualToString:@"forward"] && message.webView.canGoForward) [message.webView goForward];
+  } else if ([channel isEqualToString:@"preview:annotation-voice-event"]) {
+    if (args.count > 0 && [args[0] isKindOfClass:[NSDictionary class]]) {
+      [self emitEvent:@"preview:voice" data:@{ @"tabId": tabId, @"event": args[0] }];
+    }
+  } else if ([channel isEqualToString:@"preview:recording-input"]) {
+    if (args.count > 0 && [args[0] isKindOfClass:[NSDictionary class]]) {
+      [self emitEvent:@"preview:recordingInput" data:@{ @"tabId": tabId, @"input": args[0] }];
+    }
+  } else if ([channel isEqualToString:@"preview:element-picked"]) {
+    NSNumber *reqId = self.pendingPickReqIds[tabId];
+    if (!reqId) return;
+    [self.pendingPickReqIds removeObjectForKey:tabId];
+
+    id payloadObj = args.count > 0 ? args[0] : nil;
+    if (![payloadObj isKindOfClass:[NSDictionary class]]) {
+      [self sendReply:@{ @"id": reqId, @"ok": @YES, @"result": [NSNull null] }];
+      return;
+    }
+
+    NSDictionary *payload = (NSDictionary *)payloadObj;
+    NSDictionary *cropDict = (args.count > 1 && [args[1] isKindOfClass:[NSDictionary class]]) ? args[1] : nil;
+    NSString *reqSub = (args.count > 2 && [args[2] isKindOfClass:[NSString class]]) ? args[2] : @"attach";
+    BOOL sendEnabled = [self.annotationSendEnabled[tabId] boolValue];
+    NSString *submission = ([reqSub isEqualToString:@"send"] && sendEnabled) ? @"send" : @"attach";
+
+    WKWebView *child = message.webView;
+    WKSnapshotConfiguration *snapCfg = [[WKSnapshotConfiguration alloc] init];
+    CGRect bounds = child.bounds;
+    CGRect cropRect = bounds;
+    if (cropDict) {
+      CGFloat cx = MAX(0.0, [cropDict[@"x"] doubleValue]);
+      CGFloat cy = MAX(0.0, [cropDict[@"y"] doubleValue]);
+      CGFloat cw = [cropDict[@"width"] doubleValue];
+      CGFloat ch = [cropDict[@"height"] doubleValue];
+      if (cw > 1.0 && ch > 1.0) {
+        CGFloat clampedW = MIN(cw, MAX(1.0, bounds.size.width - cx));
+        CGFloat clampedH = MIN(ch, MAX(1.0, bounds.size.height - cy));
+        cropRect = CGRectMake(cx, cy, clampedW, clampedH);
+        snapCfg.rect = cropRect;
+      }
+    }
+
+    [child takeSnapshotWithConfiguration:snapCfg
+                       completionHandler:^(NSImage *snapshotImage, NSError *error) {
+                         [self sendToChild:tabId channel:@"preview:annotation-captured" args:@[]];
+                         NSMutableDictionary *mutablePayload = [payload mutableCopy];
+                         NSUInteger imgW = 0, imgH = 0;
+                         NSData *png = (!error && snapshotImage)
+                             ? pngDataFlattenedOntoWhite(snapshotImage, &imgW, &imgH)
+                             : nil;
+                         if (png.length > 0) {
+                           NSString *dataUrl = [NSString stringWithFormat:@"data:image/png;base64,%@",
+                                                [png base64EncodedStringWithOptions:0]];
+                           mutablePayload[@"screenshot"] = @{
+                             @"dataUrl": dataUrl,
+                             @"width": @(imgW),
+                             @"height": @(imgH),
+                             @"cropRect": @{
+                               @"x": @(cropRect.origin.x),
+                               @"y": @(cropRect.origin.y),
+                               @"width": @(cropRect.size.width),
+                               @"height": @(cropRect.size.height),
+                             },
+                           };
+                           [self sendReply:@{
+                             @"id": reqId,
+                             @"ok": @YES,
+                             @"result": @{ @"annotation": mutablePayload, @"submission": submission },
+                           }];
+                         } else {
+                           [self sendReply:@{
+                             @"id": reqId,
+                             @"ok": @YES,
+                             @"result": @{
+                               @"annotation": mutablePayload,
+                               @"submission": submission,
+                               @"screenshotFailed": @YES,
+                             },
+                           }];
+                         }
+                       }];
   }
 }
 
@@ -1167,6 +1533,10 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
   (void)userContentController;
+  if ([message.name isEqualToString:@"t3Guest"]) {
+    [self handleGuestMessage:message];
+    return;
+  }
   if (![message.body isKindOfClass:[NSString class]]) return;
   NSData *raw = [(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding];
   NSDictionary *req = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
@@ -1219,6 +1589,248 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
   } else if ([op isEqualToString:@"webview.close"]) {
     [self closeChildWebView:req[@"payload"] ?: @"default"];
     reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"webview.eval"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *wvId = [p isKindOfClass:[NSDictionary class]] ? (p[@"id"] ?: @"default") : @"default";
+    NSString *script = [p isKindOfClass:[NSDictionary class]] ? (p[@"script"] ?: @"") : @"";
+    ChildWebViewRecord *rec = self.childWebViews[wvId];
+    if (!rec || !rec.webView) {
+      reply[@"ok"] = @NO;
+      reply[@"error"] = @"child webview not found";
+      [self sendReply:reply];
+      return;
+    }
+    [rec.webView evaluateJavaScript:script
+                  completionHandler:^(id result, NSError *error) {
+                    if (error) {
+                      reply[@"ok"] = @NO;
+                      reply[@"error"] = error.localizedDescription ?: @"eval error";
+                    } else {
+                      reply[@"result"] = result ? [NSString stringWithFormat:@"%@", result] : @"";
+                    }
+                    [self sendReply:reply];
+                  }];
+    return;
+  } else if ([op isEqualToString:@"preview.setAnnotationTheme"]) {
+    NSString *payload = req[@"payload"] ?: @"";
+    id parsed = payload.length > 0
+        ? [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+        : nil;
+    if ([parsed isKindOfClass:[NSDictionary class]]) {
+      self.annotationTheme = (NSDictionary *)parsed;
+      for (NSString *tabId in self.childWebViews) {
+        [self sendToChild:tabId channel:@"preview:annotation-theme" args:@[ self.annotationTheme ]];
+      }
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.setAnnotationSendEnabled"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *tabId = [p isKindOfClass:[NSDictionary class]] ? (p[@"tabId"] ?: @"") : @"";
+    BOOL enabled = [p isKindOfClass:[NSDictionary class]] ? [p[@"enabled"] boolValue] : NO;
+    if (tabId.length > 0) {
+      self.annotationSendEnabled[tabId] = @(enabled);
+      [self sendToChild:tabId channel:@"preview:annotation-send-enabled" args:@[ @(enabled) ]];
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.updateAnnotationVoice"]) {
+    NSString *payload = req[@"payload"] ?: @"";
+    NSDictionary *state = payload.length > 0
+        ? [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+        : nil;
+    if ([state isKindOfClass:[NSDictionary class]]) {
+      NSString *tabId = state[@"tabId"] ?: @"";
+      if (tabId.length > 0) {
+        [self sendToChild:tabId channel:@"preview:annotation-voice-state" args:@[ state ]];
+      }
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.pickElement"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *tabId = [p isKindOfClass:[NSDictionary class]] ? (p[@"tabId"] ?: @"") : @"";
+    id voice = [p isKindOfClass:[NSDictionary class]] ? (p[@"voice"] ?: [NSNull null]) : [NSNull null];
+    ChildWebViewRecord *rec = self.childWebViews[tabId];
+    if (!rec || !rec.webView) {
+      reply[@"ok"] = @NO;
+      reply[@"error"] = @"Preview tab is not active";
+      [self sendReply:reply];
+      return;
+    }
+    [self cancelPendingPickForTab:tabId sendCancel:YES];
+    self.pendingPickReqIds[tabId] = reqId;
+    [self.window makeFirstResponder:rec.webView];
+    BOOL sendEnabled = [self.annotationSendEnabled[tabId] boolValue];
+    id themeArg = self.annotationTheme ?: [NSNull null];
+    [self sendToChild:tabId channel:@"preview:start-pick" args:@[ themeArg, @(sendEnabled), voice ]];
+    return;
+  } else if ([op isEqualToString:@"preview.cancelPickElement"]) {
+    NSString *tabId = req[@"payload"] ?: @"";
+    if (tabId.length > 0) {
+      [self cancelPendingPickForTab:tabId sendCancel:YES];
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.captureScreenshot"]) {
+    NSString *tabId = req[@"payload"] ?: @"";
+    ChildWebViewRecord *rec = self.childWebViews[tabId];
+    if (!rec || !rec.webView) {
+      reply[@"ok"] = @NO;
+      reply[@"error"] = @"Preview tab not found";
+      [self sendReply:reply];
+      return;
+    }
+    [rec.webView takeSnapshotWithConfiguration:nil
+                             completionHandler:^(NSImage *image, NSError *error) {
+                               NSUInteger w = 0, h = 0;
+                               NSData *png = (!error && image)
+                                   ? pngDataFlattenedOntoWhite(image, &w, &h)
+                                   : nil;
+                               if (png.length == 0) {
+                                 reply[@"ok"] = @NO;
+                                 reply[@"error"] = error.localizedDescription ?: @"Snapshot failed";
+                                 [self sendReply:reply];
+                                 return;
+                               }
+                               NSString *artDir = [self.t3HomeDir stringByAppendingPathComponent:@"preview-artifacts"];
+                               [[NSFileManager defaultManager] createDirectoryAtPath:artDir
+                                                         withIntermediateDirectories:YES
+                                                                          attributes:nil
+                                                                               error:nil];
+                               NSString *artId = [[NSUUID UUID] UUIDString].lowercaseString;
+                               NSString *filePath = [artDir stringByAppendingPathComponent:
+                                   [NSString stringWithFormat:@"%@.png", artId]];
+                               [png writeToFile:filePath atomically:YES];
+                               self.artifactPaths[artId] = filePath;
+                               NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+                               reply[@"result"] = @{
+                                 @"id": artId,
+                                 @"tabId": tabId,
+                                 @"path": filePath,
+                                 @"mimeType": @"image/png",
+                                 @"sizeBytes": @(png.length),
+                                 @"createdAt": [iso stringFromDate:[NSDate date]],
+                               };
+                               [self sendReply:reply];
+                             }];
+    return;
+  } else if ([op isEqualToString:@"preview.readArtifact"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *artId = [p isKindOfClass:[NSDictionary class]] ? (p[@"artifactId"] ?: @"") : @"";
+    NSUInteger maxBytes = [p isKindOfClass:[NSDictionary class]] ? [p[@"maxBytes"] unsignedIntegerValue] : 26214400;
+    NSString *filePath = self.artifactPaths[artId];
+    if (filePath.length == 0 && artId.length > 0) {
+      NSString *candidate = [[self.t3HomeDir stringByAppendingPathComponent:@"preview-artifacts"]
+          stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", artId.lastPathComponent]];
+      if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) filePath = candidate;
+    }
+    NSData *data = filePath.length > 0 ? [NSData dataWithContentsOfFile:filePath] : nil;
+    if (!data || data.length > maxBytes) {
+      reply[@"ok"] = @NO;
+      reply[@"error"] = data ? @"Artifact exceeds maxBytes" : @"Artifact not found";
+    } else {
+      reply[@"result"] = [data base64EncodedStringWithOptions:0];
+    }
+  } else if ([op isEqualToString:@"preview.revealArtifact"]) {
+    NSString *path = req[@"payload"] ?: @"";
+    if (path.length > 0) {
+      [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.copyArtifactToClipboard"]) {
+    NSString *path = req[@"payload"] ?: @"";
+    NSData *png = path.length > 0 ? [NSData dataWithContentsOfFile:path] : nil;
+    if (png.length > 0) {
+      NSPasteboard *pb = [NSPasteboard generalPasteboard];
+      [pb clearContents];
+      [pb setData:png forType:NSPasteboardTypePNG];
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"clipboard.writePng"]) {
+    NSString *b64 = req[@"payload"] ?: @"";
+    NSData *png = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    if (png.length > 0) {
+      NSPasteboard *pb = [NSPasteboard generalPasteboard];
+      [pb clearContents];
+      [pb setData:png forType:NSPasteboardTypePNG];
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.findInPage"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *tabId = [p isKindOfClass:[NSDictionary class]] ? (p[@"tabId"] ?: @"") : @"";
+    NSString *text = [p isKindOfClass:[NSDictionary class]] ? (p[@"text"] ?: @"") : @"";
+    NSDictionary *opts = [p isKindOfClass:[NSDictionary class]] && [p[@"options"] isKindOfClass:[NSDictionary class]] ? p[@"options"] : @{};
+    BOOL forward = opts[@"forward"] != nil ? [opts[@"forward"] boolValue] : YES;
+    BOOL newSession = opts[@"newSession"] != nil ? [opts[@"newSession"] boolValue] : YES;
+    ChildWebViewRecord *rec = self.childWebViews[tabId];
+    if (rec && rec.webView && text.length > 0) {
+      if (@available(macOS 11.0, *)) {
+        WKFindConfiguration *fc = [[WKFindConfiguration alloc] init];
+        fc.backwards = !forward;
+        fc.caseSensitive = NO;
+        fc.wraps = YES;
+        [rec.webView findString:text
+              withConfiguration:fc
+              completionHandler:^(WKFindResult *res) {
+                NSData *qJson = [NSJSONSerialization dataWithJSONObject:@[ text ] options:0 error:nil];
+                NSString *qArr = qJson ? [[NSString alloc] initWithData:qJson encoding:NSUTF8StringEncoding] : @"[\"\"]";
+                NSString *countJs = [NSString stringWithFormat:
+                    @"(function(){ var q = (%@)[0].toLowerCase(); if (!q) return 0; var t = (document.body && document.body.innerText || '').toLowerCase(); var c = 0, i = 0; while ((i = t.indexOf(q, i)) !== -1) { c++; i += q.length; } return c; })()",
+                    qArr];
+                [rec.webView evaluateJavaScript:countJs
+                              completionHandler:^(id countRes, NSError *err) {
+                                (void)err;
+                                NSInteger total = [countRes respondsToSelector:@selector(integerValue)] ? [countRes integerValue] : (res.matchFound ? 1 : 0);
+                                if (res.matchFound && total == 0) total = 1;
+                                NSInteger cur = [self.findOrdinals[tabId] integerValue];
+                                if (!res.matchFound || total == 0) {
+                                  cur = 0;
+                                } else if (newSession) {
+                                  cur = 1;
+                                } else {
+                                  cur = forward ? ((cur % total) + 1) : (cur <= 1 ? total : cur - 1);
+                                }
+                                self.findOrdinals[tabId] = @(cur);
+                                [self emitEvent:@"preview:findResult"
+                                           data:@{
+                                             @"tabId": tabId,
+                                             @"activeMatchOrdinal": @(cur),
+                                             @"matches": @(total),
+                                           }];
+                              }];
+              }];
+      }
+    }
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.stopFindInPage"]) {
+    NSString *tabId = req[@"payload"] ?: @"";
+    ChildWebViewRecord *rec = self.childWebViews[tabId];
+    self.findOrdinals[tabId] = @0;
+    if (rec && rec.webView) {
+      [rec.webView evaluateJavaScript:@"window.getSelection && window.getSelection().removeAllRanges();"
+                    completionHandler:nil];
+    }
+    [self emitEvent:@"preview:findResult"
+               data:@{ @"tabId": tabId, @"activeMatchOrdinal": @0, @"matches": @0 }];
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"preview.clearCookies"]) {
+    NSSet<NSString *> *types = [NSSet setWithObject:WKWebsiteDataTypeCookies];
+    [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:types
+                                               modifiedSince:[NSDate distantPast]
+                                           completionHandler:^{
+                                             [self sendReply:reply];
+                                           }];
+    return;
+  } else if ([op isEqualToString:@"preview.clearCache"]) {
+    NSSet<NSString *> *types = [NSSet setWithObjects:WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, nil];
+    [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:types
+                                               modifiedSince:[NSDate distantPast]
+                                           completionHandler:^{
+                                             [self sendReply:reply];
+                                           }];
+    return;
   } else if ([op isEqualToString:@"shell.openExternal"]) {
     NSString *urlStr = req[@"payload"] ?: @"";
     NSURL *u = [NSURL URLWithString:urlStr];

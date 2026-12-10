@@ -6,10 +6,11 @@
   "scripts": {
     "check:core": "scriptc coverage core/src/index.ts --node-islands=off",
     "build:core": "node scripts/build-core.mjs",
+    "build:preview-guest": "node scripts/build-preview-guest.mjs",
     "build:macos": "node scripts/build-macos.mjs",
     "bundle:macos": "node scripts/bundle-macos.mjs",
-    "build": "node scripts/build-core.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
-    "build:bundle": "node scripts/build-core.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
+    "build": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
+    "build:bundle": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
     "start": "node scripts/start.mjs",
     "dev": "node scripts/dev.mjs",
     "typecheck": "tsc -p core/tsconfig.json --noEmit",

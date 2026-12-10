@@ -27,6 +27,11 @@ if (!NodeFS.existsSync(appBin)) {
   );
   NodeChildProcess.execFileSync(
     process.execPath,
+    [NodePath.resolve(desktopDir, "scripts/build-preview-guest.mjs")],
+    { stdio: "inherit" },
+  );
+  NodeChildProcess.execFileSync(
+    process.execPath,
     [NodePath.resolve(desktopDir, "scripts/build-macos.mjs")],
     { stdio: "inherit" },
   );
