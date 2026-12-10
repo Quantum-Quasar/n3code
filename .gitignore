@@ -55,3 +55,4 @@ apps/desktop/core/.scriptc/
 apps/desktop/generated/
 
 /packages/ssh/.ssh-launcher-test-*/
+/.agents
