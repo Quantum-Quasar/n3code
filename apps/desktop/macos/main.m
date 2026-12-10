@@ -424,7 +424,11 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     repoRoot = (envRoot && envRoot[0]) ? [NSString stringWithUTF8String:envRoot] : self.t3HomeDir;
   }
 
-  self.serverPort = pickFreeLoopbackPort();
+  const char *envPort = getenv("T3CODE_PORT");
+  long parsedPort = (envPort && envPort[0]) ? strtol(envPort, NULL, 10) : 0;
+  self.serverPort = (parsedPort > 0 && parsedPort <= 65535)
+                        ? (uint16_t)parsedPort
+                        : pickFreeLoopbackPort();
   self.bootstrapToken = generateHexToken(32);
 
   // Build exact DesktopBackendBootstrap JSON via our 100% static scriptc core
@@ -460,6 +464,9 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
       [[[NSProcessInfo processInfo] environment] mutableCopy];
   env[@"PATH"] = augmentedPathForChild(nodeBin);
   env[@"T3CODE_HOME"] = self.t3HomeDir;
+  env[@"T3CODE_PORT"] = [NSString stringWithFormat:@"%u", self.serverPort];
+  env[@"T3CODE_HOST"] = @"127.0.0.1";
+  [env removeObjectForKey:@"PORT"];
   [env removeObjectForKey:@"ELECTRON_RUN_AS_NODE"];
   task.environment = env;
 
