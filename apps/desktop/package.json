@@ -1,6 +1,6 @@
 {
   "name": "@t3tools/desktop",
-  "version": "0.1.15",
+  "version": "0.1.16-nightly.20261210.6030",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "build:preview-guest": "node scripts/build-preview-guest.mjs",
     "build:macos": "node scripts/build-macos.mjs",
     "bundle:macos": "node scripts/bundle-macos.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "build": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
     "build:bundle": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
     "start": "node scripts/start.mjs",

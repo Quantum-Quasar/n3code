@@ -689,7 +689,7 @@ static NSString *mimeTypeForExtension(NSString *ext) {
 
 - (NSString *)appShortVersionString {
   NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-  return ([ver isKindOfClass:[NSString class]] && ver.length > 0) ? ver : @"0.1.15";
+  return ([ver isKindOfClass:[NSString class]] && ver.length > 0) ? ver : @"0.1.16-nightly.20261210.6030";
 }
 
 - (NSString *)currentCustomFrontendSource {
@@ -746,9 +746,10 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   // App menu
   NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
   NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"N3 Code"];
-  [appMenu addItemWithTitle:@"About N3 Code"
-                     action:@selector(orderFrontStandardAboutPanel:)
-              keyEquivalent:@""];
+  NSMenuItem *aboutItem = [appMenu addItemWithTitle:@"About N3 Code"
+                                             action:@selector(showAboutPanelMenuAction:)
+                                      keyEquivalent:@""];
+  aboutItem.target = self;
   NSMenuItem *appCheckUpdates = [appMenu addItemWithTitle:@"Check for Updates..."
                                                    action:@selector(checkForUpdatesMenuAction:)
                                             keyEquivalent:@""];
@@ -894,6 +895,38 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   [NSApp setHelpMenu:helpMenu];
 
   [NSApp setMainMenu:mainMenu];
+}
+
+- (void)showAboutPanelMenuAction:(id)sender {
+  (void)sender;
+  NSString *ver = [self appShortVersionString];
+  NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+  para.alignment = NSTextAlignmentCenter;
+  para.lineSpacing = 3.0;
+
+  NSDictionary *bodyAttrs = @{
+    NSFontAttributeName: [NSFont systemFontOfSize:11.5],
+    NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
+    NSParagraphStyleAttributeName: para,
+  };
+  NSMutableAttributedString *credits = [[NSMutableAttributedString alloc]
+      initWithString:@"Updated to scriptc by Vercel by Jason Kneen\n"
+          attributes:bodyAttrs];
+  NSMutableDictionary *linkAttrs = [bodyAttrs mutableCopy];
+  linkAttrs[NSLinkAttributeName] = [NSURL URLWithString:@"https://x.com/jasonkneen"];
+  linkAttrs[NSForegroundColorAttributeName] = [NSColor linkColor];
+  [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"x.com/jasonkneen"
+                                                                  attributes:linkAttrs]];
+  [credits appendAttributedString:[[NSAttributedString alloc]
+      initWithString:@"\n\nUnofficial fork of MIT-licensed T3 Code"
+          attributes:bodyAttrs]];
+
+  [NSApp orderFrontStandardAboutPanelWithOptions:@{
+    NSAboutPanelOptionApplicationName: @"N3 Code",
+    NSAboutPanelOptionApplicationVersion: ver,
+    NSAboutPanelOptionVersion: @"",
+    NSAboutPanelOptionCredits: credits,
+  }];
 }
 
 - (void)openSettingsMenuAction:(id)sender {
@@ -1822,6 +1855,8 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   NSString *httpBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", self.serverPort];
   NSString *wsBase = [NSString stringWithFormat:@"ws://127.0.0.1:%u", self.serverPort];
   NSString *tok = self.bootstrapToken ?: @"";
+  NSString *appVer = [self appShortVersionString];
+  NSString *updateChannel = [appVer containsString:@"nightly"] ? @"nightly" : @"latest";
 
   return [NSString stringWithFormat:
     @"window.__SCRIPTC_PLATFORM__ = 'macOS native';\n"
@@ -2090,8 +2125,8 @@ static NSString *mimeTypeForExtension(NSString *ext) {
     @"  var defaultUpdateState = {\n"
     @"    enabled: false,\n"
     @"    status: 'disabled',\n"
-    @"    channel: 'latest',\n"
-    @"    currentVersion: '0.1.15',\n"
+    @"    channel: '%@',\n"
+    @"    currentVersion: '%@',\n"
     @"    hostArch: 'arm64',\n"
     @"    appArch: 'arm64',\n"
     @"    runningUnderArm64Translation: false,\n"
@@ -2287,6 +2322,8 @@ static NSString *mimeTypeForExtension(NSString *ext) {
       : @"",
     [NSString stringWithFormat:@"'%@'", tok],
     [NSString stringWithFormat:@"'%@'", httpBase],
+    updateChannel,
+    appVer,
     localeId,
     localeId];
 }

@@ -9,6 +9,13 @@ const desktopDir = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(new URL(import.meta.url))),
   "..",
 );
+const desktopPkg = JSON.parse(
+  NodeFS.readFileSync(NodePath.resolve(desktopDir, "package.json"), "utf8"),
+);
+const appVersion =
+  typeof desktopPkg.version === "string" && desktopPkg.version.trim().length > 0
+    ? desktopPkg.version.trim()
+    : "0.1.16-nightly.20261210.6030";
 const repoRoot = NodePath.resolve(desktopDir, "../..");
 const distDir = NodePath.resolve(desktopDir, "dist");
 const binPath = NodePath.resolve(distDir, "t3-desktop");
@@ -207,8 +214,8 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>N3 Code</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.15</string>
-  <key>CFBundleVersion</key><string>0.1.15</string>
+  <key>CFBundleShortVersionString</key><string>${appVersion}</string>
+  <key>CFBundleVersion</key><string>${appVersion}</string>
   ${hasIcon ? "<key>CFBundleIconFile</key><string>AppIcon</string>" : ""}
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -2566,6 +2566,22 @@ export function AboutSettingsPanel() {
             />
           </>
         )}
+        <SettingsRow
+          id="n3-credits"
+          title={gt`N3 Code`}
+          description={gt`Updated to scriptc by Vercel by Jason Kneen. Unofficial fork of T3 Code.`}
+          control={
+            <Button
+              render={
+                <a href="https://x.com/jasonkneen" target="_blank" rel="noreferrer noopener" />
+              }
+              size="sm"
+              variant="outline"
+            >
+              @jasonkneen
+            </Button>
+          }
+        />
         <MobileAppSettingsRow />
         {primaryEnvironmentId === null ? null : (
           <SettingsRow

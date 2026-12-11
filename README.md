@@ -1,91 +1,136 @@
 <p align="center">
-  <a href="https://t3.codes">
+  <a href="https://github.com/jasonkneen/n3code">
     <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="N3 Code logo" />
   </a>
 </p>
 
 <h1 align="center">N3 Code</h1>
 
-<p align="center">The open-source control plane for coding agents.</p>
+<p align="center">A native macOS &amp; open-source control plane for coding agents — rebuilt on Cocoa, WKWebView, and <code>scriptc</code> by Vercel.</p>
 
 <p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
+  <a href="https://github.com/jasonkneen/n3code/releases"><strong>Releases</strong></a> ·
+  <a href="#how-n3-code-differs-from-t3-code">What's Different</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
+  <a href="https://x.com/jasonkneen">@jasonkneen</a>
 </p>
 
 <p align="center">
-  <a href="https://t3.codes">
+  <a href="https://github.com/jasonkneen/n3code">
     <img src="./.github/readme/hero.webp" width="100%" alt="N3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
   </a>
 </p>
 
-> An unofficial fork based on the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) source code, not affiliated with or endorsed by T3 Tools, Inc.
+> An unofficial fork based on the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) source code, updated to use `scriptc` by Vercel by [Jason Kneen](https://x.com/jasonkneen). Not affiliated with or endorsed by T3 Tools, Inc.
 
 N3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
 
 It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, N3 Code can control it.
 
+## How N3 Code differs from T3 Code
+
+T3 Code ships an Electron desktop shell. **N3 Code** replaces Electron on macOS with a lightweight native macOS shell compiled with **`scriptc`** (by Vercel) and Cocoa/WebKit while keeping full compatibility with the upstream server, web UI, contracts, and mobile clients:
+
+| Area                         | T3 Code (upstream)                            | N3 Code (`n3-code`)                                                                                                                                                                     |
+| ---------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS Desktop Shell**      | Electron (Chromium + Node main process)       | Native Objective-C Cocoa + `WKWebView` linked against a 100% static `scriptc` core (`--node-islands=off`), zero Electron and zero `node_modules` in `apps/desktop`                      |
+| **Bundled Server**           | Electron Node runtime launching `apps/server` | Standalone native `n3-server` launcher built with `scriptc` + embedded `libnode`, native `dpty` PTYs, and bundled Apple Silicon Metal speech runtime (`transcribe-cpp` + Metal `ggml`)  |
+| **Browser Previews**         | Electron `<webview>` / `WebContentsView`      | Native child `WKWebView` instances with element picker annotations, screenshots, find-in-page, and native Web Inspector                                                                 |
+| **Menus, Fonts & Frontends** | Electron `Menu` / Chromium font API           | Native macOS `NSMenu` bar & context menus, `NSFontManager` system font enumeration, and `View → Use Custom Frontend…` serving local builds over `t3code://app` with live vnode watching |
+| **Remote & Tailscale**       | Electron desktop backend exposure             | Native `ifaddrs` LAN detection and Tailscale Serve HTTPS integration directly in the Cocoa shell                                                                                        |
+| **ACP Providers**            | Raw discovered model display names            | Optional regex + replacement rules to rewrite verbose discovered ACP model names in the UI while preserving model IDs                                                                   |
+
+## Architecture
+
+N3 Code keeps all execution — agent processes, terminals, Git worktrees, checkpoints, and credentials — on the environment that owns the workspace. Every client (native macOS desktop, web, and mobile) talks to it over authenticated WebSocket RPC and HTTP.
+
+```mermaid
+flowchart TB
+  subgraph Clients["Client Surfaces"]
+    Desktop["Native macOS Desktop<br/>Cocoa · WKWebView · scriptc core<br/>t3code://app · child WKWebView previews"]
+    Web["Web App<br/>React + Vite · React Compiler · i18n"]
+    Mobile["Mobile Clients<br/>apps/mobile (RN) · apps/mobile-nitro"]
+  end
+
+  subgraph Shared["Shared Boundary"]
+    Runtime["packages/client-runtime<br/>Connections, reconnects & synced domain state"]
+    Contracts["packages/contracts<br/>Effect Schema RPC contracts & auth scopes"]
+  end
+
+  subgraph Server["Environment Server (apps/server · n3-server / Effect)"]
+    Orch["Orchestrator<br/>Pure command → event decisions"]
+    Sink["EventSink<br/>Atomic SQLite transaction"]
+    DB["SQLite (statev2)<br/>Projections, replay log & outbox"]
+    Worker["EffectWorker<br/>Async I/O on per-thread lanes"]
+    Orch --> Sink --> DB --> Worker
+    Worker -. "results as Commands" .-> Orch
+  end
+
+  subgraph Adapters["Adapters & Local Environment"]
+    Providers["Agent Providers<br/>Claude, Codex, Cursor, Grok,<br/>OpenCode, Kiro, Pi, Muse, fx, ACP"]
+    Git["Git & PTY<br/>Worktrees, hidden-ref checkpoints,<br/>diffs & native dpty terminals"]
+    Tools["MCP & Workflows<br/>MCP gateway, skills,<br/>TS workflows & schedules"]
+    Forges["Forges & Secrets<br/>GitHub, GitLab, Bitbucket,<br/>Linear, Jira, 1Password, SSH"]
+  end
+
+  Desktop --> Runtime
+  Web --> Runtime
+  Mobile --> Runtime
+  Runtime <-->|"Authenticated WS RPC + HTTP<br/>(Local · LAN · Tailscale · Relay)"| Orch
+  Sink -. "projection deltas" .-> Runtime
+  Contracts -. "typed wire boundary" .- Runtime
+  Contracts -. "typed wire boundary" .- Server
+  Worker --> Providers
+  Worker --> Git
+  Worker --> Tools
+  Worker --> Forges
+```
+
+### Key ownership boundaries
+
+- **`apps/desktop`** — Native macOS shell (`macos/main.m` + static `scriptc` core in `core/`). Supervises the bundled `n3-server` over `--bootstrap-fd 0`, renders `apps/web` (or a custom frontend via `t3code://app`), hosts native child `WKWebView` previews, and bridges native menus, dialogs, fonts, and network exposure.
+- **`apps/server`** — Effect-based environment server (`Orchestrator → EventSink → SQLite → EffectWorker`) plus the standalone native macOS launcher (`apps/server/native/`). Owns provider processes, `dpty` terminals, Git worktrees, hidden-ref checkpoints, durable workflows, and project files.
+- **`packages/client-runtime` & `packages/contracts`** — Shared connection management, multi-environment routing, synced domain state, and Effect Schema wire contracts shared across desktop, web, and mobile.
+- **`packages/provider-*`, `packages/source-control-*`, `packages/issue-tracker-*`, `packages/secret-provider-*`** — Modular adapter packages isolating provider protocols, forge APIs, trackers, and secret stores behind capability-driven interfaces.
+
+See [docs/internals/01_architecture.md](./docs/internals/01_architecture.md) for deeper invariants and subsystem docs.
+
 ## What you get
 
 - **Your subscriptions.** N3 Code does not resell tokens. It drives the agents you are already signed in to.
 - **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
+- **Native macOS speed.** Instant startup, native Cocoa menus and WebKit rendering, and a bundled standalone server with zero Electron overhead.
+- **Desktop, web, and phone.** One server, and every client shows the same threads.
 - **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
 - **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
+- **Open.** Source code is MIT licensed.
 
 ## Install
 
-### Desktop app
+### macOS Desktop App (Apple Silicon)
 
-[Download N3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
+Download the latest `N3Code-*.dmg` or `.zip` from [GitHub Releases](https://github.com/jasonkneen/n3code/releases), drag **N3 Code** into `/Applications`, and launch.
 
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
+> Because builds are ad-hoc signed rather than notarized with an Apple Developer certificate, on first launch macOS may prompt you to allow the app in **System Settings → Privacy & Security** (or run `xattr -cr /Applications/N3Code.app`).
 
-If you haven't added the Extras bucket, run `scoop bucket add extras` before installing with Scoop.
+### Build from source
 
-### Command line
-
-This installs the `t3` command. Run `t3` to start the server and open the web app.
+Requires macOS (Apple Silicon), Xcode Command Line Tools (`clang`, `codesign`), [Vite+](https://viteplus.dev) (`vp`), and `scriptc`.
 
 ```bash
-curl -fsSL https://t3.codes/install.sh | sh
+vp i
+(cd apps/web && vp run build)
+(cd apps/server && vp run build)
+node apps/server/scripts/build-native.mjs
+(cd apps/desktop && vp run build)
 ```
 
-On Windows, in PowerShell:
-
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
-
-To try it once without an install, run `npx t3@latest`.
-
-### Phone
-
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+This produces a signed standalone `apps/desktop/dist/N3Code.app`.
 
 ### Sign in to an agent
 
-N3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
-
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install N3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
-
-## "Wait, what are you selling me?"
-
-Nothing. We built N3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
-
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
+N3 Code needs at least one agent installed and signed in — for example [Claude Code](https://claude.com/product/claude-code) (`claude auth login`) or [Codex CLI](https://developers.openai.com/codex/cli) (`codex login`), or any agent from the [ACP Registry](./docs/user/providers-acp.md).
 
 ## Documentation
 
@@ -93,19 +138,16 @@ We wanted something performant, remote-ready, and truly open. If we ever go the 
 - [Remote access from a phone or another machine](./docs/user/remote-access.md)
 - [Permission modes](./docs/user/permission-modes.md)
 - [Source control](./docs/user/source-control.md)
+- [Custom frontends on desktop](./docs/user/custom-frontends.md)
 - [Connect outside agents over MCP](./docs/user/outside-agents.md)
 - [FAQ](./docs/user/faq.md)
 
 [All docs](./docs/README.md) has the full list.
 
-## Contributing
+## Credits
 
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
-
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
+- **N3 Code** native macOS + `scriptc` (by Vercel) port by [Jason Kneen](https://x.com/jasonkneen).
+- Based on the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) open-source codebase by T3 Tools, Inc.
 
 ## License
 
@@ -113,13 +155,6 @@ The source code in this repository is licensed under the [MIT License](./LICENSE
 
 ## Trademarks and forks
 
-The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
+The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons. N3 Code is an independent, unofficial fork and is not affiliated with or endorsed by T3 Tools, Inc.
 
-If you fork, redistribute, or build on T3 Code's source code:
-
-- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+See [TRADEMARK.md](./TRADEMARK.md) for the upstream trademark and branding policy.
