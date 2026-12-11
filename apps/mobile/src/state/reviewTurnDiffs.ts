@@ -14,8 +14,28 @@ const lastTurnDiffsFamily = Atom.family((key: string) =>
   ),
 );
 
+// Raw diffs are large; only the most recently answered threads keep theirs for offline review.
+const MAX_RETAINED_THREADS = 8;
+const retainedKeys = new Set<string>();
+
 export function lastReviewTurnDiffsAtom(environmentId: EnvironmentId, threadId: ThreadId) {
   return lastTurnDiffsFamily(JSON.stringify([environmentId, threadId]));
+}
+
+function retainLatestThread(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  registry: AtomRegistry.AtomRegistry,
+) {
+  const key = JSON.stringify([environmentId, threadId]);
+  retainedKeys.delete(key);
+  retainedKeys.add(key);
+  if (retainedKeys.size > MAX_RETAINED_THREADS) {
+    const oldest = retainedKeys.values().next().value!;
+    retainedKeys.delete(oldest);
+    registry.set(lastTurnDiffsFamily(oldest), EMPTY_TURN_DIFFS);
+  }
+  return lastTurnDiffsFamily(key);
 }
 
 export const recordReviewTurnDiffAnswer = (
@@ -32,7 +52,7 @@ export const recordReviewTurnDiffAnswer = (
     if (target.input.ignoreWhitespace === true || value.fromTurnCount !== value.toTurnCount - 1) {
       return;
     }
-    const atom = lastReviewTurnDiffsAtom(target.environmentId, value.threadId);
+    const atom = retainLatestThread(target.environmentId, value.threadId, registry);
     const current = registry.get(atom);
     const diff = reviewTurnDiffText(value);
     if (current[value.toTurnCount] === diff) return;

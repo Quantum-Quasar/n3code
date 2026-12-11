@@ -121,8 +121,15 @@ private final class ZoomableImagePage: UIScrollView, UIScrollViewDelegate {
   private static let cache: NSCache<NSString, UIImage> = {
     let c = NSCache<NSString, UIImage>()
     c.countLimit = 24
+    // Decoded full-size photos are tens of MB each, so a count alone does not bound memory.
+    c.totalCostLimit = 128 * 1024 * 1024
     return c
   }()
+
+  private static func cacheImage(_ image: UIImage, forKey key: String) {
+    let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+    cache.setObject(image, forKey: key as NSString, cost: cost)
+  }
 
   private let imageView = UIImageView()
   private let spinner = UIActivityIndicatorView(style: .medium)
@@ -238,7 +245,7 @@ private final class ZoomableImagePage: UIScrollView, UIScrollViewDelegate {
           guard let self, self.currentURLString == urlString else { return }
           self.spinner.stopAnimating()
           if let image {
-            Self.cache.setObject(image, forKey: urlString as NSString)
+            Self.cacheImage(image, forKey: urlString)
             self.imageView.image = image
           }
         }
@@ -253,7 +260,7 @@ private final class ZoomableImagePage: UIScrollView, UIScrollViewDelegate {
         guard let self, self.currentURLString == urlString else { return }
         self.spinner.stopAnimating()
         if let image {
-          Self.cache.setObject(image, forKey: urlString as NSString)
+          Self.cacheImage(image, forKey: urlString)
           self.imageView.image = image
         }
       }

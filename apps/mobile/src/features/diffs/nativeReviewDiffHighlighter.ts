@@ -1,4 +1,5 @@
 import { tokenizeCode, type HighlightScheme, type TokenizedCode } from "../../lib/highlights";
+import { onMemoryWarningClear } from "../../lib/memoryWarningCaches";
 import type { NativeReviewDiffFile, NativeReviewDiffSource } from "./nativeReviewDiffTypes";
 import type { NativeReviewDiffRow, NativeReviewDiffToken } from "./nativeReviewDiffSurface";
 import { diffHighlightTraceId, traceDiffHighlight } from "./nativeReviewDiffTrace";
@@ -45,7 +46,8 @@ function hasConsecutiveLineNumbers(
 
 // Native lexing is non-incremental. Cache theme-independent raw records, never
 // expanded token objects for an entire large file. Bound both entry count and bytes.
-const MAX_TOKEN_CACHE_BYTES = 64 * 1024 * 1024;
+// The newest entry stays even past the cap, so scrolling one large file never re-lexes it.
+const MAX_TOKEN_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_TOKEN_CACHE_ENTRIES = 8;
 // LRU entries own only token data; source contexts and diff rows can collect independently.
 const tokenCacheKeys = new WeakMap<object, object>();
@@ -77,17 +79,23 @@ function getCachedTokens(
     }
   }
   const tokens = tokenizeCode(typeof contents === "string" ? contents : contents(), language);
-  if (tokens.byteLength <= MAX_TOKEN_CACHE_BYTES) {
-    tokenCache.set(cacheKey, { language, tokens });
-    tokenCacheBytes += tokens.byteLength;
-  }
-  while (tokenCacheBytes > MAX_TOKEN_CACHE_BYTES || tokenCache.size > MAX_TOKEN_CACHE_ENTRIES) {
+  tokenCache.set(cacheKey, { language, tokens });
+  tokenCacheBytes += tokens.byteLength;
+  while (
+    tokenCache.size > 1 &&
+    (tokenCacheBytes > MAX_TOKEN_CACHE_BYTES || tokenCache.size > MAX_TOKEN_CACHE_ENTRIES)
+  ) {
     const oldest = tokenCache.keys().next().value!;
     tokenCacheBytes -= tokenCache.get(oldest)!.tokens.byteLength;
     tokenCache.delete(oldest);
   }
   return tokens;
 }
+
+onMemoryWarningClear(() => {
+  tokenCache.clear();
+  tokenCacheBytes = 0;
+});
 
 const fullSourceContexts = new WeakMap<
   NativeReviewDiffSource,

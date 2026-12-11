@@ -18,6 +18,18 @@ import * as Schema from "effect/Schema";
 
 import { createTranscriptJsonReader } from "../project/AgentSessionJson.ts";
 
+// Each parsed record otherwise holds its own copy of these strings, and the usage cache keeps
+// every record: a long history retains hundreds of thousands of identical copies.
+const MAX_INTERNED_MODELS = 1_024;
+const internedModels = new Map<string, string>();
+
+function internString(table: Map<string, string>, value: string): string {
+  const existing = table.get(value);
+  if (existing !== undefined) return existing;
+  if (table !== internedModels || table.size < MAX_INTERNED_MODELS) table.set(value, value);
+  return value;
+}
+
 export function hashCacheDiscriminator(value: string): string {
   return NodeCrypto.createHash("sha256").update(value).digest("hex");
 }
@@ -412,9 +424,24 @@ export async function readTranscriptRecords<State>(
       return content.toString("utf8");
     };
 
+    const sessionIds = new Map<string, string>();
+    const keep = (record: UsageRecord, out: UsageRecord[]) => {
+      const model = internString(internedModels, record.model);
+      const sessionId = internString(sessionIds, record.sessionId);
+      out.push(
+        record.rateModel === undefined
+          ? { ...record, model, sessionId }
+          : {
+              ...record,
+              model,
+              sessionId,
+              rateModel: internString(internedModels, record.rateModel),
+            },
+      );
+    };
     const parseLine = (lineBuffer: Buffer, lineState: State, out: UsageRecord[]): void => {
       if (!mightCarryUsage(lineBuffer)) return;
-      for (const record of format.parseLine(toLineString(lineBuffer), lineState)) out.push(record);
+      for (const record of format.parseLine(toLineString(lineBuffer), lineState)) keep(record, out);
     };
 
     const records: UsageRecord[] = [];
@@ -446,7 +473,7 @@ export async function readTranscriptRecords<State>(
       if (streaming) {
         streaming.write(decoder!.end());
         const projected = streaming.finish();
-        for (const record of format.parseProjected(projected, lineState)) out.push(record);
+        for (const record of format.parseProjected(projected, lineState)) keep(record, out);
       } else if (pendingBytes > 0) {
         const line =
           pendingChunks.length === 1

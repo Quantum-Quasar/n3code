@@ -9,8 +9,10 @@ import { rasterizeSvg } from "./uikit.ts";
 // One loader per URL: rows that scroll back in reuse it, and native code caches its decode.
 const loaders = new Map<string, ImageLoader>();
 const svgLoaders = new Map<string, ImageLoader>();
-const MAX_LOADERS = 300;
-const MAX_SVG_LOADERS = 100;
+// Each loader keeps its source bytes and decoded bitmap, so these caps bound native image memory.
+const MAX_LOADERS = 64;
+// A 960px raster is ~3.7 MB.
+const MAX_SVG_LOADERS = 24;
 // Enough for a full-width inline embed at 3x without blowing memory.
 const SVG_PIXEL_SIZE = 960;
 

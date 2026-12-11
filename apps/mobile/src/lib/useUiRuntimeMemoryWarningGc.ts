@@ -1,6 +1,8 @@
 import { AppState } from "react-native";
 import { scheduleOnUI } from "react-native-worklets";
 
+import { clearCachesForMemoryWarning } from "./memoryWarningCaches";
+
 function collectUiRuntimeGarbage() {
   "worklet";
   const gc = (globalThis as { gc?: () => void }).gc;
@@ -14,7 +16,10 @@ function collectUiRuntimeGarbage() {
  */
 export function installUiRuntimeMemoryWarningGc(): () => void {
   const collect = () => scheduleOnUI(collectUiRuntimeGarbage);
-  const warning = AppState.addEventListener("memoryWarning", collect);
+  const warning = AppState.addEventListener("memoryWarning", () => {
+    clearCachesForMemoryWarning();
+    collect();
+  });
   const leave = AppState.addEventListener("change", (state) => {
     if (state === "background") collect();
   });
