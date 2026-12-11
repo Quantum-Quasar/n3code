@@ -44,6 +44,7 @@ interface BrowserSurfaceStoreState {
   ) => void;
   readonly presentContent: (tabId: string, content: BrowserSurfaceContentPresentation) => void;
   readonly release: (tabId: string, owner: symbol) => void;
+  readonly remove: (tabId: string) => void;
 }
 
 export interface BrowserSurfaceLease {
@@ -206,10 +207,21 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
         },
       };
     }),
+  remove: (tabId) =>
+    set((state) => {
+      if (!(tabId in state.byTabId) && !(tabId in state.activityByTabId)) return state;
+      const { [tabId]: _removedRect, ...byTabId } = state.byTabId;
+      const { [tabId]: _removedActivity, ...activityByTabId } = state.activityByTabId;
+      return { byTabId, activityByTabId };
+    }),
 }));
 
 export const acquireBrowserSurfaceActivity = (tabId: string): (() => void) =>
   useBrowserSurfaceStore.getState().acquireActivity(tabId);
+
+/** Drops a tab's layout entry once its webview is gone for good (not on a transient slot unmount). */
+export const removeBrowserSurface = (tabId: string): void =>
+  useBrowserSurfaceStore.getState().remove(tabId);
 
 export function acquireBrowserSurface(
   tabId: string,

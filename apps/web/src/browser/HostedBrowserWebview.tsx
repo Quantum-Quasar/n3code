@@ -20,6 +20,7 @@ import { cn, isMacPlatform } from "~/lib/utils";
 
 import {
   browserSurfaceElementId,
+  removeBrowserSurface,
   resolveBrowserSurfacePanelRect,
   useBrowserSurfaceStore,
 } from "./browserSurfaceStore";
@@ -135,6 +136,11 @@ export function HostedBrowserWebview(props: {
       lease.release();
     };
   }, [clientSettingsHydrated, runtimeTabId, serverDriven, tabId, threadRef.threadId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a runtimeTabId is retired once this webview no longer mounts it, so its surface layout entry can go too
+  useEffect(() => {
+    return () => removeBrowserSurface(runtimeTabId);
+  }, [runtimeTabId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies the server color scheme to the desktop preview tab through the desktop bridge
   useEffect(() => {
@@ -446,13 +452,17 @@ export function HostedBrowserWebview(props: {
 
     syncBounds(true);
 
+    // Only the active tab needs continuous polling (overlay occlusion, drag-resize, animation);
+    // a hidden tab's bounds don't change on their own, so it waits for `active` to flip instead.
     let rafId = 0;
-    const tick = () => {
-      if (disposed) return;
-      syncBounds();
+    if (active) {
+      const tick = () => {
+        if (disposed) return;
+        syncBounds();
+        rafId = requestAnimationFrame(tick);
+      };
       rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
+    }
 
     const stopResize = nativePlaceholderRef.current
       ? observeResize(nativePlaceholderRef.current, () => syncBounds())

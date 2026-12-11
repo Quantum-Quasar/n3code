@@ -420,6 +420,11 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 @property (strong) NSView *container;
 @property (strong) WKWebView *webView;
 @property (assign) BOOL audioMuted;
+/** Preserved across eviction/re-materialization so a parked (webView == nil) tab reopens as-is. */
+@property (copy) NSString *parkedURL;
+@property (copy) NSString *colorScheme;
+@property (assign) double zoomFactor;
+@property (assign) CFAbsoluteTime lastActiveAt;
 @end
 
 @implementation ChildWebViewRecord
@@ -645,6 +650,8 @@ static NSString *mimeTypeForExtension(NSString *ext) {
 @property (strong) NSMutableDictionary<NSString *, NSNumber *> *pendingPickReqIds;
 @property (strong) NSMutableDictionary<NSString *, NSNumber *> *annotationSendEnabled;
 @property (strong) NSMutableDictionary<NSString *, NSString *> *artifactPaths;
+/** Insertion order of artifactPaths keys, so capture can evict the oldest past the cap. */
+@property (strong) NSMutableArray<NSString *> *artifactOrder;
 @property (strong) NSMutableDictionary<NSString *, NSNumber *> *findOrdinals;
 @property (copy) NSDictionary *annotationTheme;
 @property (copy) NSString *previewGuestScript;
@@ -2334,6 +2341,7 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   self.pendingPickReqIds = [NSMutableDictionary dictionary];
   self.annotationSendEnabled = [NSMutableDictionary dictionary];
   self.artifactPaths = [NSMutableDictionary dictionary];
+  self.artifactOrder = [NSMutableArray array];
   self.findOrdinals = [NSMutableDictionary dictionary];
   self.customFrontendWatchFd = -1;
   self.t3HomeDir = resolveT3HomeDir();
@@ -2435,7 +2443,15 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   (void)notification;
   [self stopWatchingCustomFrontendDirectory];
   if (self.serverTask != nil && self.serverTask.isRunning) {
-    [self.serverTask terminate];
+    NSTask *task = self.serverTask;
+    [task terminate];
+    // Mirrors restartRealServer's grace period: never leave the bundled server orphaned on quit.
+    for (int i = 0; i < 30 && task.isRunning; i++) {
+      usleep(100000);
+    }
+    if (task.isRunning) {
+      kill(task.processIdentifier, SIGKILL);
+    }
   }
 }
 
@@ -2653,6 +2669,120 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   [self webView:webView didFailNavigation:navigation withError:error];
 }
 
+// Caps the number of live (materialized) child WKWebViews; the rest stay parked as URL/zoom/
+// colorScheme state on their ChildWebViewRecord and re-materialize on next activation.
+static const NSUInteger kMaxLiveChildWebViews = 4;
+
+- (ChildWebViewRecord *)childWebViewRecord:(NSString *)wvId createIfMissing:(BOOL)create {
+  ChildWebViewRecord *rec = self.childWebViews[wvId];
+  if (!rec && create) {
+    rec = [[ChildWebViewRecord alloc] init];
+    rec.colorScheme = @"system";
+    rec.zoomFactor = 1.0;
+    self.childWebViews[wvId] = rec;
+  }
+  return rec;
+}
+
+- (void)materializeChildWebView:(ChildWebViewRecord *)rec frame:(NSRect)frame {
+  if (rec.webView) return;
+  NSView *container = [[NSView alloc] initWithFrame:frame];
+  container.wantsLayer = YES;
+  container.layer.zPosition = 100.0;
+  container.layer.cornerRadius = 6.0;
+  container.layer.masksToBounds = YES;
+  container.autoresizingMask = NSViewNotSizable;
+
+  WKWebViewConfiguration *childCfg = [[WKWebViewConfiguration alloc] init];
+  childCfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+  @try {
+    [childCfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+  } @catch (NSException *ex) {
+    (void)ex;
+  }
+  WKUserContentController *childUcc = childCfg.userContentController;
+  [childUcc addScriptMessageHandler:self name:@"t3Guest"];
+  if (self.previewGuestScript.length > 0) {
+    WKUserScript *guestScript = [[WKUserScript alloc]
+          initWithSource:self.previewGuestScript
+           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:YES];
+    [childUcc addUserScript:guestScript];
+  }
+
+  WKWebView *child = [[WKWebView alloc] initWithFrame:container.bounds configuration:childCfg];
+  child.navigationDelegate = self;
+  child.UIDelegate = self;
+  if (@available(macOS 13.3, *)) {
+    child.inspectable = YES;
+  }
+  child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  child.pageZoom = rec.zoomFactor > 0 ? rec.zoomFactor : 1.0;
+  if ([rec.colorScheme isEqualToString:@"dark"]) {
+    child.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  } else if ([rec.colorScheme isEqualToString:@"light"]) {
+    child.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  }
+  [container addSubview:child];
+  [self.window.contentView addSubview:container positioned:NSWindowAbove relativeTo:self.webView];
+
+  rec.container = container;
+  rec.webView = child;
+  if (rec.parkedURL.length > 0) {
+    NSURL *target = [NSURL URLWithString:rec.parkedURL];
+    if (target) [child loadRequest:[NSURLRequest requestWithURL:target]];
+  }
+}
+
+/** Full WKWebView teardown; does not touch the record itself (callers decide to park or drop it). */
+- (void)teardownChildWebView:(WKWebView *)wv {
+  [wv stopLoading];
+  [wv.configuration.userContentController removeAllUserScripts];
+  [wv.configuration.userContentController removeScriptMessageHandlerForName:@"t3Guest"];
+  wv.navigationDelegate = nil;
+  wv.UIDelegate = nil;
+}
+
+- (void)setChildWebView:(WKWebView *)wv mediaPlaybackSuspended:(BOOL)suspended {
+  if (!wv) return;
+  [wv setAllMediaPlaybackSuspended:suspended completionHandler:^{}];
+}
+
+/** Tears down the live WKWebView but keeps the record (parked URL/zoom/colorScheme) for reopening. */
+- (void)unmaterializeChildWebView:(NSString *)wvId {
+  ChildWebViewRecord *rec = self.childWebViews[wvId];
+  if (!rec || !rec.webView) return;
+  rec.parkedURL = rec.webView.URL.absoluteString ?: rec.parkedURL;
+  rec.zoomFactor = rec.webView.pageZoom;
+  [self teardownChildWebView:rec.webView];
+  [rec.container removeFromSuperview];
+  rec.webView = nil;
+  rec.container = nil;
+}
+
+- (void)evictLeastRecentlyActiveHiddenChildWebViewsExcept:(NSString *)keepId {
+  NSMutableArray<NSString *> *liveHiddenIds = [NSMutableArray array];
+  NSUInteger liveCount = 0;
+  for (NSString *key in self.childWebViews) {
+    ChildWebViewRecord *rec = self.childWebViews[key];
+    if (rec.webView == nil) continue;
+    liveCount++;
+    if (![key isEqualToString:keepId] && rec.container.hidden) [liveHiddenIds addObject:key];
+  }
+  if (liveCount <= kMaxLiveChildWebViews) return;
+  [liveHiddenIds sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+    CFAbsoluteTime ta = self.childWebViews[a].lastActiveAt;
+    CFAbsoluteTime tb = self.childWebViews[b].lastActiveAt;
+    return ta < tb ? NSOrderedAscending : (ta > tb ? NSOrderedDescending : NSOrderedSame);
+  }];
+  NSUInteger overBy = liveCount - kMaxLiveChildWebViews;
+  for (NSString *wvId in liveHiddenIds) {
+    if (overBy == 0) break;
+    [self unmaterializeChildWebView:wvId];
+    overBy--;
+  }
+}
+
 - (void)openOrUpdateChildWebView:(NSDictionary *)params {
   NSString *wvId = params[@"id"] ?: @"default";
   NSString *urlStr = params[@"url"];
@@ -2660,68 +2790,54 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   BOOL visible = rectDict[@"visible"] != nil ? [rectDict[@"visible"] boolValue] : YES;
   NSRect nextFrame = [self cocoaRectFromDom:rectDict];
 
-  ChildWebViewRecord *rec = self.childWebViews[wvId];
-  if (!rec) {
-    NSView *container = [[NSView alloc] initWithFrame:nextFrame];
-    container.wantsLayer = YES;
-    container.layer.zPosition = 100.0;
-    container.layer.cornerRadius = 6.0;
-    container.layer.masksToBounds = YES;
-    container.autoresizingMask = NSViewNotSizable;
+  ChildWebViewRecord *rec = [self childWebViewRecord:wvId createIfMissing:YES];
+  if (urlStr.length > 0) rec.parkedURL = urlStr;
 
-    WKWebViewConfiguration *childCfg = [[WKWebViewConfiguration alloc] init];
-    childCfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
-    @try {
-      [childCfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
-    } @catch (NSException *ex) {
-      (void)ex;
+  if (!visible) {
+    // Not yet (or no longer) shown: keep the tab parked instead of spinning up a hidden WKWebView.
+    if (rec.webView) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      rec.container.hidden = YES;
+      [CATransaction commit];
+      [self setChildWebView:rec.webView mediaPlaybackSuspended:YES];
+      if (urlStr.length > 0) {
+        NSURL *target = [NSURL URLWithString:urlStr];
+        if (target) [rec.webView loadRequest:[NSURLRequest requestWithURL:target]];
+      }
     }
-    WKUserContentController *childUcc = childCfg.userContentController;
-    [childUcc addScriptMessageHandler:self name:@"t3Guest"];
-    if (self.previewGuestScript.length > 0) {
-      WKUserScript *guestScript = [[WKUserScript alloc]
-            initWithSource:self.previewGuestScript
-             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-          forMainFrameOnly:YES];
-      [childUcc addUserScript:guestScript];
-    }
-
-    WKWebView *child = [[WKWebView alloc] initWithFrame:container.bounds configuration:childCfg];
-    child.navigationDelegate = self;
-    child.UIDelegate = self;
-    if (@available(macOS 13.3, *)) {
-      child.inspectable = YES;
-    }
-    child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [container addSubview:child];
-    [self.window.contentView addSubview:container positioned:NSWindowAbove relativeTo:self.webView];
-
-    rec = [[ChildWebViewRecord alloc] init];
-    rec.container = container;
-    rec.webView = child;
-    self.childWebViews[wvId] = rec;
+    return;
   }
+
+  BOOL wasMaterialized = rec.webView != nil;
+  BOOL wasHidden = wasMaterialized && rec.container.hidden;
+  if (!wasMaterialized) {
+    [self materializeChildWebView:rec frame:nextFrame];
+  }
+  rec.lastActiveAt = CFAbsoluteTimeGetCurrent();
 
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  rec.container.hidden = !visible;
-  if (visible && !NSEqualRects(rec.container.frame, nextFrame)) {
+  rec.container.hidden = NO;
+  if (!NSEqualRects(rec.container.frame, nextFrame)) {
     rec.container.frame = nextFrame;
     rec.webView.frame = rec.container.bounds;
   }
   [CATransaction commit];
+  if (wasHidden) [self setChildWebView:rec.webView mediaPlaybackSuspended:NO];
 
-  if (urlStr.length > 0) {
+  if (wasMaterialized && urlStr.length > 0) {
     NSURL *target = [NSURL URLWithString:urlStr];
     if (target) [rec.webView loadRequest:[NSURLRequest requestWithURL:target]];
   }
+
+  [self evictLeastRecentlyActiveHiddenChildWebViewsExcept:wvId];
 }
 
 - (void)controlChildWebView:(NSDictionary *)params {
   NSString *wvId = params[@"id"] ?: @"default";
   NSString *action = params[@"action"] ?: @"";
-  ChildWebViewRecord *rec = self.childWebViews[wvId];
-  if (!rec && [action isEqualToString:@"navigate"]) {
+  if ([action isEqualToString:@"navigate"] && !self.childWebViews[wvId]) {
     [self openOrUpdateChildWebView:@{
       @"id": wvId,
       @"url": params[@"url"] ?: @"",
@@ -2729,6 +2845,7 @@ static NSString *mimeTypeForExtension(NSString *ext) {
     }];
     return;
   }
+  ChildWebViewRecord *rec = self.childWebViews[wvId];
   if (!rec) return;
   if ([action isEqualToString:@"back"] && rec.webView.canGoBack) [rec.webView goBack];
   else if ([action isEqualToString:@"forward"] && rec.webView.canGoForward) [rec.webView goForward];
@@ -2737,36 +2854,57 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   else if ([action isEqualToString:@"stop"]) [rec.webView stopLoading];
   else if ([action isEqualToString:@"shown"]) {
     BOOL vis = [params[@"visible"] boolValue];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    rec.container.hidden = !vis;
-    [CATransaction commit];
+    if (vis && !rec.webView) {
+      [self materializeChildWebView:rec frame:NSMakeRect(0, 0, 1, 1)];
+      [self evictLeastRecentlyActiveHiddenChildWebViewsExcept:wvId];
+    }
+    if (rec.webView) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      rec.container.hidden = !vis;
+      [CATransaction commit];
+      [self setChildWebView:rec.webView mediaPlaybackSuspended:!vis];
+    }
+    if (vis) rec.lastActiveAt = CFAbsoluteTimeGetCurrent();
   } else if ([action isEqualToString:@"zoom"]) {
     double z = [params[@"zoomFactor"] doubleValue];
-    if (z >= 0.25 && z <= 5.0) rec.webView.pageZoom = z;
+    if (z >= 0.25 && z <= 5.0) {
+      rec.zoomFactor = z;
+      if (rec.webView) rec.webView.pageZoom = z;
+    }
   } else if ([action isEqualToString:@"colorScheme"]) {
     NSString *cs = params[@"colorScheme"] ?: @"system";
-    if ([cs isEqualToString:@"dark"]) {
-      rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    } else if ([cs isEqualToString:@"light"]) {
-      rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-    } else {
-      rec.webView.appearance = nil;
+    rec.colorScheme = cs;
+    if (rec.webView) {
+      if ([cs isEqualToString:@"dark"]) {
+        rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+      } else if ([cs isEqualToString:@"light"]) {
+        rec.webView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+      } else {
+        rec.webView.appearance = nil;
+      }
     }
   } else if ([action isEqualToString:@"audioMuted"]) {
     BOOL muted = [params[@"muted"] boolValue];
     rec.audioMuted = muted;
-    NSString *js = muted
-        ? @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=true;});"
-        : @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=false;});";
-    [rec.webView evaluateJavaScript:js completionHandler:nil];
+    if (rec.webView) {
+      NSString *js = muted
+          ? @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=true;});"
+          : @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=false;});";
+      [rec.webView evaluateJavaScript:js completionHandler:nil];
+    }
   } else if ([action isEqualToString:@"devtools"]) {
-    [self toggleWebInspectorForWebView:rec.webView forceShow:YES];
-    [self emitChildState:rec.webView id:wvId loading:rec.webView.isLoading];
+    if (rec.webView) {
+      [self toggleWebInspectorForWebView:rec.webView forceShow:YES];
+      [self emitChildState:rec.webView id:wvId loading:rec.webView.isLoading];
+    }
   } else if ([action isEqualToString:@"navigate"]) {
     NSString *urlStr = params[@"url"] ?: @"";
-    NSURL *target = [NSURL URLWithString:urlStr];
-    if (target) [rec.webView loadRequest:[NSURLRequest requestWithURL:target]];
+    rec.parkedURL = urlStr;
+    if (rec.webView) {
+      NSURL *target = [NSURL URLWithString:urlStr];
+      if (target) [rec.webView loadRequest:[NSURLRequest requestWithURL:target]];
+    }
   }
 }
 
@@ -2775,9 +2913,27 @@ static NSString *mimeTypeForExtension(NSString *ext) {
   [self cancelPendingPickForTab:key sendCancel:NO];
   ChildWebViewRecord *rec = self.childWebViews[key];
   if (rec) {
-    [rec.webView.configuration.userContentController removeScriptMessageHandlerForName:@"t3Guest"];
-    [rec.container removeFromSuperview];
+    if (rec.webView) {
+      [self teardownChildWebView:rec.webView];
+      [rec.container removeFromSuperview];
+    }
     [self.childWebViews removeObjectForKey:key];
+  }
+  [self.annotationSendEnabled removeObjectForKey:key];
+  [self.findOrdinals removeObjectForKey:key];
+}
+
+/** Caps retained preview-screenshot artifacts; drops the oldest file and its dictionary entry. */
+- (void)evictOldPreviewArtifacts {
+  static const NSUInteger kMaxPreviewArtifacts = 30;
+  while (self.artifactOrder.count > kMaxPreviewArtifacts) {
+    NSString *oldestId = self.artifactOrder.firstObject;
+    [self.artifactOrder removeObjectAtIndex:0];
+    NSString *path = self.artifactPaths[oldestId];
+    [self.artifactPaths removeObjectForKey:oldestId];
+    if (path.length > 0) {
+      [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
   }
 }
 
@@ -3204,6 +3360,8 @@ static NSString *mimeTypeForExtension(NSString *ext) {
                                    [NSString stringWithFormat:@"%@.png", artId]];
                                [png writeToFile:filePath atomically:YES];
                                self.artifactPaths[artId] = filePath;
+                               [self.artifactOrder addObject:artId];
+                               [self evictOldPreviewArtifacts];
                                NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
                                reply[@"result"] = @{
                                  @"id": artId,
