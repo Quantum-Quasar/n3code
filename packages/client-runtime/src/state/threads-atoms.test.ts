@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   EventId,
   ORCHESTRATION_V2_WS_METHODS,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
@@ -410,6 +411,59 @@ describe("createEnvironmentThreadStateAtoms", () => {
 
       unmount();
       yield* Deferred.await(subscription.closed);
+    }),
+  );
+
+  it.effect("evicts only the oldest idle resume cache past the cap", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ socketSnapshot: false });
+      const cap = 8;
+      const makeIdleThread = (i: number) => {
+        const threadId = ThreadId.make(`thread-cap-${i}`);
+        return {
+          threadId,
+          atom: h.details.stateAtom({ environmentId: TARGET.environmentId, threadId }),
+        };
+      };
+      const oldestIdle = makeIdleThread(0);
+      let newestIdle = oldestIdle;
+      const idleThreads = [oldestIdle];
+      for (let i = 1; i <= cap; i++) {
+        newestIdle = makeIdleThread(i);
+        idleThreads.push(newestIdle);
+      }
+
+      for (const { threadId, atom } of idleThreads) {
+        const unmount = h.registry.mount(atom);
+        const sub = yield* Queue.take(h.subscriptions);
+        yield* Queue.offer(sub.events, {
+          kind: "snapshot",
+          snapshotSequence: 7,
+          projection: { ...THREAD, thread: { ...THREAD.thread, id: threadId } },
+        });
+        yield* Queue.offer(sub.events, { kind: "synchronized" });
+        yield* observeState(h.registry, atom, (state) => state.status === "live");
+        unmount();
+        yield* Deferred.await(sub.closed);
+      }
+
+      const newestIdleAtom = newestIdle.atom;
+      const oldestIdleAtom = oldestIdle.atom;
+      const loadsBeforeWarm = h.counts().diskLoads;
+      const remountWarm = h.registry.mount(newestIdleAtom);
+      const warmSub = yield* Queue.take(h.subscriptions);
+      expect(warmSub.afterSequence).toBe(7);
+      expect(h.counts().diskLoads).toBe(loadsBeforeWarm);
+      remountWarm();
+      yield* Deferred.await(warmSub.closed);
+
+      const loadsBeforeCold = h.counts().diskLoads;
+      const remountCold = h.registry.mount(oldestIdleAtom);
+      const coldSub = yield* Queue.take(h.subscriptions);
+      expect(coldSub.afterSequence).toBeUndefined();
+      expect(h.counts().diskLoads).toBe(loadsBeforeCold + 1);
+      remountCold();
+      yield* Deferred.await(coldSub.closed);
     }),
   );
 });

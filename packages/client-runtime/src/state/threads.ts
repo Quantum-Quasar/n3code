@@ -1726,13 +1726,29 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Caps how many closed threads keep a retained snapshot at once: an
+  // expanded-history thread shouldPersistThread refuses to persist would
+  // otherwise hold its full projection for the whole idle TTL regardless of size.
+  const RESUMED_THREAD_IDLE_CAP = 8;
+  const idleResumeCaches = new Set<ThreadResumeCache>();
+  const markResumeCacheIdle = (resumeCache: ThreadResumeCache) => {
+    idleResumeCaches.delete(resumeCache);
+    idleResumeCaches.add(resumeCache);
+    if (idleResumeCaches.size <= RESUMED_THREAD_IDLE_CAP) return;
+    const oldest = idleResumeCaches.values().next().value;
+    if (oldest === undefined) return;
+    idleResumeCaches.delete(oldest);
+    oldest.snapshot = undefined;
+    oldest.owner = undefined;
+  };
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
-    Atom.make((): ThreadResumeCache => ({
-      snapshot: undefined,
-      owner: undefined,
-    })).pipe(
+    Atom.make((get): ThreadResumeCache => {
+      const resumeCache: ThreadResumeCache = { snapshot: undefined, owner: undefined };
+      get.addFinalizer(() => idleResumeCaches.delete(resumeCache));
+      return resumeCache;
+    }).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),
     ),
@@ -1745,6 +1761,8 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          idleResumeCaches.delete(resume);
+          get.addFinalizer(() => markResumeCacheIdle(resume));
           const live = threadStateChanges(environmentId, threadId, resume);
           return resume.snapshot === undefined
             ? live

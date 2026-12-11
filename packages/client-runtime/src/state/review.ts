@@ -205,6 +205,7 @@ export function createReviewEnvironmentAtoms<R, E>(
     diffFilePatch: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:review:diff-file-patch",
       staleTimeMs: 5 * 60_000,
+      idleTtlMs: 60_000,
       refreshTrigger: ({ environmentId, input }, patch) =>
         input.preview === undefined
           ? undefined
