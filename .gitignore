@@ -60,3 +60,8 @@ apps/server/native/dist/
 /packages/ssh/.ssh-launcher-test-*/
 /.agents
 /.agent
+/.cua/
+/.local/
+/.features/
+/.t3code-native/
+/dist/
