@@ -689,7 +689,7 @@ static NSString *mimeTypeForExtension(NSString *ext) {
 
 - (NSString *)appShortVersionString {
   NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-  return ([ver isKindOfClass:[NSString class]] && ver.length > 0) ? ver : @"0.1.16-nightly.20261210.6030";
+  return ([ver isKindOfClass:[NSString class]] && ver.length > 0) ? ver : @"0.1.16-nightly.20261211.6031";
 }
 
 - (NSString *)currentCustomFrontendSource {
