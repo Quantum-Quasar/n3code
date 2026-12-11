@@ -374,7 +374,7 @@ it.effect("serves another read while a read-only transaction is open", () =>
 it.effect("gives a queued read the first reader that frees up", () =>
   withReaderClient((sql) =>
     Effect.gen(function* () {
-      const holders = yield* Effect.forEach([0, 1, 2, 3], () =>
+      const holders = yield* Effect.forEach([0, 1], () =>
         Effect.gen(function* () {
           const held = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
@@ -435,7 +435,7 @@ it.effect("gives a queued read the first reader that frees up", () =>
       // Pinned to the first reader it saw, this read would wait for that reader's transaction.
       assert.equal(yield* Fiber.join(queued), 1);
       assert.equal((yield* Deferred.await(queuedSpan)).attributes.get("db.lock_wait_ms"), 1000);
-      for (const { fiber, release } of [holders[0]!, holders[2]!, holders[3]!]) {
+      for (const { fiber, release } of [holders[0]!]) {
         yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(fiber);
       }

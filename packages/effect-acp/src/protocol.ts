@@ -199,19 +199,25 @@ const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
 const parserFactory = RpcSerialization.ndJsonRpc();
+// A line with no newline yet would otherwise grow `buffer` without bound.
+const MAX_ND_JSON_RPC_LINE_LENGTH = 64 * 1024 * 1024;
 // ndJsonRpc skips lines that are not JSON. A malformed agent line has to end the
 // session, so frames are split here and each nonblank one goes through the strict codec.
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
   const decoder = new TextDecoder();
   let buffer = "";
-  const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
-    codec.decode(line).map((message) => ({
+  const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> => {
+    if (line.length > MAX_ND_JSON_RPC_LINE_LENGTH) {
+      throw new Error(`ACP line exceeded the ${MAX_ND_JSON_RPC_LINE_LENGTH}-character limit.`);
+    }
+    return codec.decode(line).map((message) => ({
       message: normalizeAcpJsonRpcError(
         message as RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded,
       ),
       lineLength: line.length,
     }));
+  };
   return {
     // Every message in a batch line is charged the whole line.
     decode: (bytes: Uint8Array | string): ReadonlyArray<AcpDecodedWireMessage> => {
@@ -220,6 +226,11 @@ const makeStrictNdJsonRpcParser = () => {
       // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
       if (lastNewline === -1) {
         buffer += chunk;
+        if (buffer.length > MAX_ND_JSON_RPC_LINE_LENGTH) {
+          throw new Error(
+            `ACP line exceeded the ${MAX_ND_JSON_RPC_LINE_LENGTH}-character limit without a newline.`,
+          );
+        }
         return [];
       }
       const lines = (buffer + chunk.slice(0, lastNewline)).split("\n");

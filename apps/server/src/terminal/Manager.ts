@@ -133,7 +133,7 @@ const QUIET_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 30;
 // Bounds how late a steady command's silent exit or new child is seen.
 const STEADY_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 5;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
-const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
+const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 32;
 const MAX_PENDING_TERMINAL_METADATA_CHANGES = 256;
 const DEFAULT_OPEN_COLS = 120;
 const DEFAULT_OPEN_ROWS = 30;
@@ -1419,6 +1419,11 @@ export class BoundedTerminalHistory {
       .join("");
     return this.cachedValue;
   }
+
+  /** Drops the cached full-text copy; chunks are kept, so a later `value()` still rebuilds it. */
+  releaseCache(): void {
+    this.cachedValue = null;
+  }
 }
 
 // Pop beyond Ghostty's eight-entry Kitty stacks on both screens before clearing
@@ -2354,6 +2359,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     session.outputDeltaTrailingHighSurrogate = false;
     session.omittedQueries = [];
   };
+  // An exited session gets no more deltas; viewers behind the cutoff fall back to a snapshot.
+  const evictOutputDeltas = (session: TerminalSessionState) => {
+    session.outputDeltas = [];
+    session.outputDeltaHead = 0;
+    session.outputDeltaBytes = 0;
+    session.outputDeltaEvictedThroughSequence = session.eventSequence;
+  };
   const recordOutputDelta = (
     session: TerminalSessionState,
     sequence: number,
@@ -3249,6 +3261,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           ? nextEvent.event.signal
           : null;
         const eventStamp = advanceEventSequence(session);
+        session.history.releaseCache();
+        evictOutputDeltas(session);
 
         return {
           type: "exit",
@@ -3317,6 +3331,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       session.pendingProcessEventIndex = 0;
       session.processEventDrainRunning = false;
       session.updatedAt = updatedAt;
+      session.history.releaseCache();
+      evictOutputDeltas(session);
       return [undefined, state] as const;
     });
 
