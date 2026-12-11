@@ -228,13 +228,39 @@ let imageWorkerUnavailable = false;
 let nextImageWorkerId = 0;
 const pendingImageWorkerTasks = new Map<number, (response: ImageWorkerResponse | null) => void>();
 
+// Idle workers still hold their own heap; terminate after a quiet period and recreate lazily.
+const IMAGE_WORKER_IDLE_TTL_MS = 30_000;
+let imageWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearImageWorkerIdleTimer() {
+  if (imageWorkerIdleTimer !== null) {
+    clearTimeout(imageWorkerIdleTimer);
+    imageWorkerIdleTimer = null;
+  }
+}
+
+function scheduleImageWorkerIdleTermination() {
+  clearImageWorkerIdleTimer();
+  imageWorkerIdleTimer = setTimeout(() => {
+    imageWorkerIdleTimer = null;
+    if (pendingImageWorkerTasks.size > 0) return;
+    imageWorker?.terminate();
+    imageWorker = null;
+  }, IMAGE_WORKER_IDLE_TTL_MS);
+}
+
 function settleImageWorkerTask(id: number, response: ImageWorkerResponse | null) {
   pendingImageWorkerTasks.get(id)?.(response);
   pendingImageWorkerTasks.delete(id);
+  if (pendingImageWorkerTasks.size === 0) scheduleImageWorkerIdleTermination();
 }
 
 function startImageWorker(): Worker | null {
-  if (imageWorker || imageWorkerUnavailable || typeof Worker !== "function") return imageWorker;
+  if (imageWorker) {
+    clearImageWorkerIdleTimer();
+    return imageWorker;
+  }
+  if (imageWorkerUnavailable || typeof Worker !== "function") return null;
   try {
     imageWorker = new Worker(new URL("./imageCompression.worker.ts", import.meta.url), {
       type: "module",
@@ -248,10 +274,12 @@ function startImageWorker(): Worker | null {
   );
   imageWorker.addEventListener("error", () => {
     imageWorkerUnavailable = true;
+    clearImageWorkerIdleTimer();
     imageWorker?.terminate();
     imageWorker = null;
     for (const id of pendingImageWorkerTasks.keys()) settleImageWorkerTask(id, null);
   });
+  scheduleImageWorkerIdleTermination();
   return imageWorker;
 }
 

@@ -810,6 +810,9 @@ export class GhosttyTerminalSurface {
       this.linkRowStability = [];
       this.cancelRender();
       this.setSelectionAutoscroll(0);
+      // Release the HiDPI backing store while hidden; fit() reallocates it on show.
+      this.canvas.width = 0;
+      this.canvas.height = 0;
       return;
     }
     this.fit();
@@ -1139,6 +1142,8 @@ export class GhosttyTerminalSurface {
     }
     this.removeEvents();
     this.core.dispose();
+    this.canvas.width = 0;
+    this.canvas.height = 0;
     if (
       this.canvas.parentElement === this.mount ||
       this.input.parentElement === this.mount ||

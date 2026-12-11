@@ -68,7 +68,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
     readonly input: { readonly threadId: string; readonly terminalId?: string | undefined };
   }) => JSON.stringify([environmentId, input.threadId, input.terminalId ?? null]);
   const lifecycleConcurrency = { mode: "serial" as const, key: terminalThreadKey };
-  const MAX_CACHED_TERMINAL_BUFFERS = 64;
+  const MAX_CACHED_TERMINAL_BUFFERS = 16;
   const cachedBuffers = new Map<string, CachedTerminalBuffer>();
   const attachLaunchSignature = (
     input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>,

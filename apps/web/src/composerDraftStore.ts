@@ -4285,6 +4285,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         removePreviewAnnotation: (threadRef, annotationId) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           if (!threadKey || !annotationId) return;
+          const removedImage = get().draftsByThreadKey[threadKey]?.images.find(
+            (image) => image.id === annotationId,
+          );
+          if (removedImage) {
+            revokeObjectPreviewUrl(removedImage.previewUrl);
+          }
           set((state) => {
             const current = state.draftsByThreadKey[threadKey];
             if (!current) return state;
