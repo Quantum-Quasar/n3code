@@ -10,6 +10,9 @@
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <arpa/inet.h>
+#import <fcntl.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 #import <netinet/in.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -150,8 +153,212 @@ static NSString *augmentedPathForChild(NSString *nodeBin) {
   [parts addObject:[home stringByAppendingPathComponent:@".cargo/bin"]];
   [parts addObject:@"/opt/homebrew/bin"];
   [parts addObject:@"/usr/local/bin"];
+  [parts addObject:@"/Applications/Tailscale.app/Contents/MacOS"];
   [parts addObject:existing];
   return [parts componentsJoinedByString:@":"];
+}
+
+static BOOL isTailscaleIpv4String(NSString *ip) {
+  unsigned int a = 0, b = 0, c = 0, d = 0;
+  if (sscanf(ip.UTF8String, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return NO;
+  return (a == 100 && b >= 64 && b <= 127);
+}
+
+static BOOL isUsableLanIpv4String(NSString *ip) {
+  if (ip.length == 0) return NO;
+  if ([ip hasPrefix:@"127."] || [ip hasPrefix:@"169.254."]) return NO;
+  if (isTailscaleIpv4String(ip)) return NO;
+  return YES;
+}
+
+static BOOL isDeprioritizedInterfaceName(NSString *name) {
+  static NSArray<NSString *> *prefixes = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    prefixes = @[
+      @"bridge", @"utun", @"ipsec", @"ppp", @"tun", @"tap", @"wg",
+      @"docker", @"veth", @"virbr", @"vmnet", @"vboxnet", @"awdl",
+      @"llw", @"anpi", @"ap", @"br-"
+    ];
+  });
+  for (NSString *p in prefixes) {
+    if ([name hasPrefix:p]) return YES;
+  }
+  return NO;
+}
+
+static NSDictionary *scanNetworkInterfaces(void) {
+  struct ifaddrs *ifaddr = NULL;
+  if (getifaddrs(&ifaddr) != 0 || ifaddr == NULL) {
+    return @{ @"lanHost": [NSNull null], @"tailscaleIps": @[], @"hasTailscaleV6": @NO };
+  }
+  NSString *preferredLan = nil;
+  NSString *fallbackLan = nil;
+  NSMutableArray<NSString *> *tailscaleIps = [NSMutableArray array];
+  NSMutableSet<NSString *> *seenTsIps = [NSMutableSet set];
+  BOOL hasTailscaleV6 = NO;
+
+  for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr == NULL) continue;
+    if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+    NSString *name = [NSString stringWithUTF8String:ifa->ifa_name ?: ""];
+    int family = ifa->ifa_addr->sa_family;
+    if (family == AF_INET) {
+      char hostBuf[INET_ADDRSTRLEN];
+      struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+      if (inet_ntop(AF_INET, &sin->sin_addr, hostBuf, sizeof(hostBuf)) != NULL) {
+        NSString *ip = [NSString stringWithUTF8String:hostBuf];
+        if (isTailscaleIpv4String(ip)) {
+          if (![seenTsIps containsObject:ip]) {
+            [seenTsIps addObject:ip];
+            [tailscaleIps addObject:ip];
+          }
+        } else if (isUsableLanIpv4String(ip)) {
+          if (!isDeprioritizedInterfaceName(name)) {
+            if (!preferredLan) preferredLan = ip;
+          } else if (!fallbackLan) {
+            fallbackLan = ip;
+          }
+        }
+      }
+    } else if (family == AF_INET6) {
+      char hostBuf[INET6_ADDRSTRLEN];
+      struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+      if (inet_ntop(AF_INET6, &sin6->sin6_addr, hostBuf, sizeof(hostBuf)) != NULL) {
+        NSString *ip6 = [[NSString stringWithUTF8String:hostBuf] lowercaseString];
+        if ([ip6 hasPrefix:@"fd7a:115c:a1e0:"]) {
+          hasTailscaleV6 = YES;
+        }
+      }
+    }
+  }
+  freeifaddrs(ifaddr);
+
+  NSString *lanHost = preferredLan ?: fallbackLan;
+  return @{
+    @"lanHost": lanHost ?: [NSNull null],
+    @"tailscaleIps": tailscaleIps,
+    @"hasTailscaleV6": @(hasTailscaleV6),
+  };
+}
+
+static NSString *resolveTailscaleBinary(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSArray<NSString *> *candidates = @[
+    @"/opt/homebrew/bin/tailscale",
+    @"/usr/local/bin/tailscale",
+    @"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+  ];
+  for (NSString *c in candidates) {
+    if ([fm isExecutableFileAtPath:c]) return c;
+  }
+  return nil;
+}
+
+static NSDictionary *readTailscaleStatusDict(void) {
+  NSString *bin = resolveTailscaleBinary();
+  if (bin.length == 0) return nil;
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = [NSURL fileURLWithPath:bin];
+  task.arguments = @[ @"status", @"--json" ];
+  NSPipe *outPipe = [NSPipe pipe];
+  NSPipe *errPipe = [NSPipe pipe];
+  task.standardOutput = outPipe;
+  task.standardError = errPipe;
+
+  NSError *err = nil;
+  if (![task launchAndReturnError:&err]) return nil;
+
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block NSData *stdoutData = nil;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    stdoutData = [outPipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    dispatch_semaphore_signal(done);
+  });
+  if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC))) != 0) {
+    if (task.isRunning) [task terminate];
+    return nil;
+  }
+  if (task.terminationStatus != 0 || stdoutData.length == 0) return nil;
+  id parsed = [NSJSONSerialization JSONObjectWithData:stdoutData options:0 error:nil];
+  if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+  NSDictionary *root = (NSDictionary *)parsed;
+  NSString *backendState = [root[@"BackendState"] isKindOfClass:[NSString class]] ? root[@"BackendState"] : @"";
+  if ([backendState isEqualToString:@"Stopped"] || [backendState isEqualToString:@"NeedsLogin"]) {
+    return nil;
+  }
+  NSDictionary *selfNode = [root[@"Self"] isKindOfClass:[NSDictionary class]] ? root[@"Self"] : nil;
+  NSString *dnsName = [selfNode[@"DNSName"] isKindOfClass:[NSString class]] ? selfNode[@"DNSName"] : @"";
+  while ([dnsName hasSuffix:@"."]) {
+    dnsName = [dnsName substringToIndex:dnsName.length - 1];
+  }
+  NSMutableArray<NSString *> *ipv4s = [NSMutableArray array];
+  NSArray *rawIps = [selfNode[@"TailscaleIPs"] isKindOfClass:[NSArray class]]
+      ? selfNode[@"TailscaleIPs"]
+      : ([root[@"TailscaleIPs"] isKindOfClass:[NSArray class]] ? root[@"TailscaleIPs"] : @[]);
+  for (id item in rawIps) {
+    if ([item isKindOfClass:[NSString class]] && isTailscaleIpv4String((NSString *)item)) {
+      [ipv4s addObject:(NSString *)item];
+    }
+  }
+  return @{
+    @"running": @YES,
+    @"magicDnsName": dnsName.length > 0 ? dnsName : [NSNull null],
+    @"tailnetIpv4Addresses": ipv4s,
+  };
+}
+
+static NSString *readLocalEnvironmentId(uint16_t port) {
+  if (port == 0) return nil;
+  NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/.well-known/t3/environment", port]];
+  if (!url) return nil;
+  NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2.0];
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block NSData *respData = nil;
+  __block NSInteger status = 0;
+  [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    (void)error;
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+      status = ((NSHTTPURLResponse *)response).statusCode;
+    }
+    respData = data;
+    dispatch_semaphore_signal(sem);
+  }] resume];
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)));
+  if (status != 200 || respData.length == 0) return nil;
+  id json = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+  if ([json isKindOfClass:[NSDictionary class]] && [json[@"environmentId"] isKindOfClass:[NSString class]]) {
+    return json[@"environmentId"];
+  }
+  return nil;
+}
+
+static BOOL probeTailscaleHttpsEndpoint(NSString *httpsBaseUrl, NSString *expectedEnvId) {
+  if (httpsBaseUrl.length == 0) return NO;
+  NSURL *url = [NSURL URLWithString:[httpsBaseUrl stringByAppendingString:@"/.well-known/t3/environment"]];
+  if (!url) return NO;
+  NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2.5];
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block NSData *respData = nil;
+  __block NSInteger status = 0;
+  [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    (void)error;
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+      status = ((NSHTTPURLResponse *)response).statusCode;
+    }
+    respData = data;
+    dispatch_semaphore_signal(sem);
+  }] resume];
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)));
+  if (status != 200 || respData.length == 0) return NO;
+  id json = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+  if (![json isKindOfClass:[NSDictionary class]]) return NO;
+  NSString *envId = [json[@"environmentId"] isKindOfClass:[NSString class]] ? json[@"environmentId"] : nil;
+  if (expectedEnvId.length > 0) {
+    return [envId isEqualToString:expectedEnvId];
+  }
+  return envId.length > 0;
 }
 
 static NSString *loadPreviewGuestScript(NSDictionary *hints) {
@@ -218,16 +425,214 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 @implementation ChildWebViewRecord
 @end
 
-/* ── Main WebView Subclass (captures last mouseDown for native drag) ────── */
+/* ── Native Context Menu Handler ────────────────────────────────────────── */
+
+@interface T3ContextMenuHandler : NSObject
+@property (copy) NSString *selectedId;
+- (void)handleContextMenuItem:(NSMenuItem *)sender;
+@end
+
+@implementation T3ContextMenuHandler
+- (void)handleContextMenuItem:(NSMenuItem *)sender {
+  if ([sender.representedObject isKindOfClass:[NSString class]]) {
+    self.selectedId = (NSString *)sender.representedObject;
+  }
+}
+@end
+
+/* ── Custom Frontend Picker Browse Helper ───────────────────────────────── */
+
+@interface T3CustomFrontendBrowseHelper : NSObject
+@property (weak) NSTextField *sourceField;
+- (void)browseFolder:(id)sender;
+@end
+
+@implementation T3CustomFrontendBrowseHelper
+- (void)browseFolder:(id)sender {
+  (void)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = NO;
+  panel.canChooseDirectories = YES;
+  panel.allowsMultipleSelection = NO;
+  panel.prompt = @"Choose";
+  panel.message = @"Choose a built frontend folder containing index.html";
+  if ([panel runModal] == NSModalResponseOK && panel.URL.path.length > 0) {
+    self.sourceField.stringValue = panel.URL.path;
+  }
+}
+@end
+
+/* ── Custom Frontend WKURLSchemeHandler (t3code://app) ──────────────────── */
+
+static NSString *mimeTypeForExtension(NSString *ext) {
+  NSString *lower = [ext lowercaseString];
+  static NSDictionary<NSString *, NSString *> *map = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    map = @{
+      @"html": @"text/html; charset=utf-8",
+      @"htm": @"text/html; charset=utf-8",
+      @"js": @"application/javascript; charset=utf-8",
+      @"mjs": @"application/javascript; charset=utf-8",
+      @"cjs": @"application/javascript; charset=utf-8",
+      @"css": @"text/css; charset=utf-8",
+      @"json": @"application/json; charset=utf-8",
+      @"map": @"application/json; charset=utf-8",
+      @"svg": @"image/svg+xml",
+      @"png": @"image/png",
+      @"jpg": @"image/jpeg",
+      @"jpeg": @"image/jpeg",
+      @"gif": @"image/gif",
+      @"webp": @"image/webp",
+      @"ico": @"image/x-icon",
+      @"woff": @"font/woff",
+      @"woff2": @"font/woff2",
+      @"ttf": @"font/ttf",
+      @"otf": @"font/otf",
+      @"wasm": @"application/wasm",
+      @"txt": @"text/plain; charset=utf-8",
+      @"xml": @"application/xml; charset=utf-8",
+      @"pdf": @"application/pdf",
+      @"mp3": @"audio/mpeg",
+      @"wav": @"audio/wav",
+      @"ogg": @"audio/ogg",
+      @"mp4": @"video/mp4",
+      @"webm": @"video/webm",
+    };
+  });
+  return map[lower] ?: @"application/octet-stream";
+}
+
+@interface T3CustomFrontendSchemeHandler : NSObject <WKURLSchemeHandler>
+@property (copy) NSString *rootDirectory;
+@end
+
+@implementation T3CustomFrontendSchemeHandler
+
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+  (void)webView;
+  NSURL *reqUrl = urlSchemeTask.request.URL;
+  NSString *rootDir = [self.rootDirectory stringByStandardizingPath];
+  if (rootDir.length == 0 || !reqUrl) {
+    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:reqUrl ?: [NSURL URLWithString:@"t3code://app/"]
+                                                          statusCode:404
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:@{ @"Content-Type": @"text/plain; charset=utf-8" }];
+    [urlSchemeTask didReceiveResponse:resp];
+    [urlSchemeTask didReceiveData:[@"Custom frontend directory not configured" dataUsingEncoding:NSUTF8StringEncoding]];
+    [urlSchemeTask didFinish];
+    return;
+  }
+
+  NSString *relPath = reqUrl.path ?: @"/";
+  while ([relPath hasPrefix:@"/"]) {
+    relPath = [relPath substringFromIndex:1];
+  }
+  if (relPath.length == 0) {
+    relPath = @"index.html";
+  }
+
+  NSString *candidate = [[rootDir stringByAppendingPathComponent:relPath] stringByStandardizingPath];
+  NSString *rootPrefix = [rootDir hasSuffix:@"/"] ? rootDir : [rootDir stringByAppendingString:@"/"];
+  BOOL insideRoot = [candidate isEqualToString:rootDir] || [candidate hasPrefix:rootPrefix];
+
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *resolvedPath = nil;
+  if (insideRoot) {
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:candidate isDirectory:&isDir]) {
+      if (isDir) {
+        NSString *nestedIndex = [candidate stringByAppendingPathComponent:@"index.html"];
+        if ([fm fileExistsAtPath:nestedIndex isDirectory:&isDir] && !isDir) {
+          resolvedPath = nestedIndex;
+        }
+      } else {
+        resolvedPath = candidate;
+      }
+    } else if (relPath.pathExtension.length == 0) {
+      NSString *fallbackIndex = [rootDir stringByAppendingPathComponent:@"index.html"];
+      if ([fm fileExistsAtPath:fallbackIndex isDirectory:&isDir] && !isDir) {
+        resolvedPath = fallbackIndex;
+      }
+    }
+  }
+
+  NSData *body = resolvedPath ? [NSData dataWithContentsOfFile:resolvedPath] : nil;
+  if (!body) {
+    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:reqUrl
+                                                          statusCode:404
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:@{
+                                                          @"Content-Type": @"text/plain; charset=utf-8",
+                                                          @"Cache-Control": @"no-store",
+                                                        }];
+    [urlSchemeTask didReceiveResponse:resp];
+    [urlSchemeTask didReceiveData:[@"Not Found" dataUsingEncoding:NSUTF8StringEncoding]];
+    [urlSchemeTask didFinish];
+    return;
+  }
+
+  NSString *mime = mimeTypeForExtension(resolvedPath.pathExtension);
+  NSDictionary<NSString *, NSString *> *headers = @{
+    @"Content-Type": mime,
+    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
+    @"Cache-Control": @"no-store",
+    @"Access-Control-Allow-Origin": @"*",
+  };
+  NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:reqUrl
+                                                        statusCode:200
+                                                       HTTPVersion:@"HTTP/1.1"
+                                                      headerFields:headers];
+  [urlSchemeTask didReceiveResponse:resp];
+  [urlSchemeTask didReceiveData:body];
+  [urlSchemeTask didFinish];
+}
+
+- (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+  (void)webView;
+  (void)urlSchemeTask;
+}
+
+@end
+
+/* ── Main WebView Subclass (captures last mouseDown + zoom key aliases) ─── */
 
 @interface T3WebView : WKWebView
 @property (strong) NSEvent *lastMouseDownEvent;
+@property (weak) id zoomActionTarget;
 @end
 
 @implementation T3WebView
 - (void)mouseDown:(NSEvent *)event {
   self.lastMouseDownEvent = event;
   [super mouseDown:event];
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+  NSEventModifierFlags mods =
+      event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                             NSEventModifierFlagControl | NSEventModifierFlagShift);
+  BOOL cmdOnly = (mods == NSEventModifierFlagCommand);
+  BOOL cmdShift = (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+  NSString *chars = event.charactersIgnoringModifiers ?: @"";
+  if ((cmdOnly || cmdShift) && self.zoomActionTarget != nil) {
+    // Handle Cmd+Shift+= (Cmd++), numpad +, numpad -, and numpad 0 in addition to menu items.
+    unsigned short kc = event.keyCode;
+    if ((cmdShift && ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"])) ||
+        (cmdOnly && ([chars isEqualToString:@"+"] || kc == 69))) {
+      [NSApp sendAction:@selector(zoomInWebView:) to:self.zoomActionTarget from:self];
+      return YES;
+    }
+    if (cmdOnly && kc == 78) {
+      [NSApp sendAction:@selector(zoomOutWebView:) to:self.zoomActionTarget from:self];
+      return YES;
+    }
+    if (cmdOnly && kc == 82) {
+      [NSApp sendAction:@selector(resetZoomWebView:) to:self.zoomActionTarget from:self];
+      return YES;
+    }
+  }
+  return [super performKeyEquivalent:event];
 }
 @end
 
@@ -250,6 +655,19 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 @property (copy) NSString *bootstrapToken;
 @property (copy) NSString *bearerAccessToken;
 @property (copy) NSString *t3HomeDir;
+@property (copy) NSString *serverExposureMode;
+@property (assign) BOOL tailscaleServeEnabled;
+@property (assign) uint16_t tailscaleServePort;
+@property (copy) NSString *devUrl;
+@property (copy) NSString *customFrontendServer;
+@property (copy) NSString *customFrontendDirectory;
+@property (assign) BOOL customFrontendActive;
+@property (strong) T3CustomFrontendSchemeHandler *customFrontendSchemeHandler;
+@property (strong) dispatch_source_t customFrontendWatchSource;
+@property (assign) int customFrontendWatchFd;
+@property (copy) NSDate *customFrontendIndexMtime;
+@property (assign) BOOL customFrontendReloadScheduled;
+@property (strong) T3CustomFrontendBrowseHelper *activeBrowseHelper;
 @end
 
 @implementation T3DesktopDelegate
@@ -269,6 +687,59 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   [fh closeFile];
 }
 
+- (NSString *)appShortVersionString {
+  NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+  return ([ver isKindOfClass:[NSString class]] && ver.length > 0) ? ver : @"0.1.15";
+}
+
+- (NSString *)currentCustomFrontendSource {
+  if (self.customFrontendServer.length > 0) return self.customFrontendServer;
+  if (self.customFrontendDirectory.length > 0) return self.customFrontendDirectory;
+  return nil;
+}
+
+- (NSURL *)defaultFrontendUrl {
+  if (self.devUrl.length > 0) {
+    return [NSURL URLWithString:self.devUrl];
+  }
+  return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#/", self.serverPort]];
+}
+
+- (BOOL)toggleWebInspectorForWebView:(WKWebView *)wv forceShow:(BOOL)forceShow {
+  if (!wv) return NO;
+  if (@available(macOS 13.3, *)) {
+    wv.inspectable = YES;
+  }
+  SEL inspSel = NSSelectorFromString(@"_inspector");
+  if (![wv respondsToSelector:inspSel]) return NO;
+  id inspector = ((id (*)(id, SEL))[wv methodForSelector:inspSel])(wv, inspSel);
+  if (!inspector) return NO;
+  SEL visSel = NSSelectorFromString(@"isVisible");
+  SEL showSel = NSSelectorFromString(@"show");
+  SEL closeSel = NSSelectorFromString(@"close");
+  BOOL visible = NO;
+  if ([inspector respondsToSelector:visSel]) {
+    visible = ((BOOL (*)(id, SEL))[inspector methodForSelector:visSel])(inspector, visSel);
+  }
+  if (!forceShow && visible && [inspector respondsToSelector:closeSel]) {
+    ((void (*)(id, SEL))[inspector methodForSelector:closeSel])(inspector, closeSel);
+    return YES;
+  }
+  if ([inspector respondsToSelector:showSel]) {
+    ((void (*)(id, SEL))[inspector methodForSelector:showSel])(inspector, showSel);
+    return YES;
+  }
+  return NO;
+}
+
+- (void)dispatchMenuAction:(NSString *)action reveal:(BOOL)reveal {
+  if (reveal && self.window) {
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+  }
+  [self emitEvent:@"menu:action" data:@{ @"action": action ?: @"" }];
+}
+
 - (void)setupMainMenu {
   NSMenu *mainMenu = [[NSMenu alloc] init];
 
@@ -278,6 +749,20 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   [appMenu addItemWithTitle:@"About N3 Code"
                      action:@selector(orderFrontStandardAboutPanel:)
               keyEquivalent:@""];
+  NSMenuItem *appCheckUpdates = [appMenu addItemWithTitle:@"Check for Updates..."
+                                                   action:@selector(checkForUpdatesMenuAction:)
+                                            keyEquivalent:@""];
+  appCheckUpdates.target = self;
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *settingsItem = [appMenu addItemWithTitle:@"Settings..."
+                                                action:@selector(openSettingsMenuAction:)
+                                         keyEquivalent:@","];
+  settingsItem.target = self;
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *servicesItem = [appMenu addItemWithTitle:@"Services" action:nil keyEquivalent:@""];
+  NSMenu *servicesMenu = [[NSMenu alloc] initWithTitle:@"Services"];
+  servicesItem.submenu = servicesMenu;
+  [NSApp setServicesMenu:servicesMenu];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Hide N3 Code" action:@selector(hide:) keyEquivalent:@"h"];
   NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others"
@@ -290,7 +775,14 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   appMenuItem.submenu = appMenu;
   [mainMenu addItem:appMenuItem];
 
-  // Edit menu (enables Cmd+C/V/X/A/Z inside WKWebView)
+  // File menu (Cmd+W belongs to renderer tab close; Close Window intentionally has no shortcut)
+  NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
+  NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+  [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@""];
+  fileMenuItem.submenu = fileMenu;
+  [mainMenu addItem:fileMenuItem];
+
+  // Edit menu
   NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
   NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
   [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
@@ -300,29 +792,77 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
   [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
   [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  NSMenuItem *pasteAsText = [editMenu addItemWithTitle:@"Paste as Text"
+                                                action:@selector(pasteAsTextMenuAction:)
+                                         keyEquivalent:@"v"];
+  pasteAsText.keyEquivalentModifierMask = NSEventModifierFlagShift | NSEventModifierFlagCommand;
+  pasteAsText.target = self;
+  [editMenu addItemWithTitle:@"Delete" action:@selector(delete:) keyEquivalent:@""];
+  [editMenu addItem:[NSMenuItem separatorItem]];
   [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  [editMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *speechItem = [editMenu addItemWithTitle:@"Speech" action:nil keyEquivalent:@""];
+  NSMenu *speechMenu = [[NSMenu alloc] initWithTitle:@"Speech"];
+  [speechMenu addItemWithTitle:@"Start Speaking" action:@selector(startSpeaking:) keyEquivalent:@""];
+  [speechMenu addItemWithTitle:@"Stop Speaking" action:@selector(stopSpeaking:) keyEquivalent:@""];
+  speechItem.submenu = speechMenu;
   editMenuItem.submenu = editMenu;
   [mainMenu addItem:editMenuItem];
 
   // View menu
   NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
   NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+  viewMenu.autoenablesItems = NO;
   NSMenuItem *reloadItem = [viewMenu addItemWithTitle:@"Reload"
                                                action:@selector(reloadWebView:)
                                         keyEquivalent:@"r"];
   reloadItem.target = self;
+  NSMenuItem *forceReloadItem = [viewMenu addItemWithTitle:@"Force Reload"
+                                                    action:@selector(forceReloadWebView:)
+                                             keyEquivalent:@"r"];
+  forceReloadItem.keyEquivalentModifierMask = NSEventModifierFlagShift | NSEventModifierFlagCommand;
+  forceReloadItem.target = self;
+  NSMenuItem *devToolsItem = [viewMenu addItemWithTitle:@"Toggle Developer Tools"
+                                                 action:@selector(toggleDevToolsMenuAction:)
+                                          keyEquivalent:@"i"];
+  devToolsItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+  devToolsItem.target = self;
+  NSMenuItem *customFrontendItem = [viewMenu addItemWithTitle:@"Use Custom Frontend…"
+                                                       action:@selector(useCustomFrontendMenuAction:)
+                                                keyEquivalent:@""];
+  customFrontendItem.target = self;
+
+  NSString *cfSource = [self currentCustomFrontendSource];
+  if (cfSource.length > 0) {
+    NSMenuItem *sourceItem = [viewMenu addItemWithTitle:cfSource action:nil keyEquivalent:@""];
+    sourceItem.enabled = NO;
+    if (!self.customFrontendActive) {
+      NSMenuItem *unavailItem = [viewMenu addItemWithTitle:@"Saved frontend unavailable"
+                                                    action:nil
+                                             keyEquivalent:@""];
+      unavailItem.enabled = NO;
+    }
+    NSString *restoreTitle =
+        self.devUrl.length > 0 ? @"Restore Default Frontend" : @"Restore Bundled Frontend";
+    NSMenuItem *restoreItem = [viewMenu addItemWithTitle:restoreTitle
+                                                  action:@selector(restoreBundledFrontendMenuAction:)
+                                           keyEquivalent:@""];
+    restoreItem.target = self;
+  }
+
+  [viewMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *zoomResetItem = [viewMenu addItemWithTitle:@"Actual Size"
+                                                  action:@selector(resetZoomWebView:)
+                                           keyEquivalent:@"0"];
+  zoomResetItem.target = self;
   NSMenuItem *zoomInItem = [viewMenu addItemWithTitle:@"Zoom In"
                                                action:@selector(zoomInWebView:)
-                                        keyEquivalent:@"+"];
+                                        keyEquivalent:@"="];
   zoomInItem.target = self;
   NSMenuItem *zoomOutItem = [viewMenu addItemWithTitle:@"Zoom Out"
                                                 action:@selector(zoomOutWebView:)
                                          keyEquivalent:@"-"];
   zoomOutItem.target = self;
-  NSMenuItem *zoomResetItem = [viewMenu addItemWithTitle:@"Actual Size"
-                                                  action:@selector(resetZoomWebView:)
-                                           keyEquivalent:@"0"];
-  zoomResetItem.target = self;
   [viewMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *fullScreen = [viewMenu addItemWithTitle:@"Toggle Full Screen"
                                                action:@selector(toggleFullScreen:)
@@ -336,11 +876,411 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
   [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
   [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
-  [winMenu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+  [winMenu addItem:[NSMenuItem separatorItem]];
+  [winMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
   winMenuItem.submenu = winMenu;
   [mainMenu addItem:winMenuItem];
+  [NSApp setWindowsMenu:winMenu];
+
+  // Help menu
+  NSMenuItem *helpMenuItem = [[NSMenuItem alloc] init];
+  NSMenu *helpMenu = [[NSMenu alloc] initWithTitle:@"Help"];
+  NSMenuItem *helpCheckUpdates = [helpMenu addItemWithTitle:@"Check for Updates..."
+                                                     action:@selector(checkForUpdatesMenuAction:)
+                                              keyEquivalent:@""];
+  helpCheckUpdates.target = self;
+  helpMenuItem.submenu = helpMenu;
+  [mainMenu addItem:helpMenuItem];
+  [NSApp setHelpMenu:helpMenu];
 
   [NSApp setMainMenu:mainMenu];
+}
+
+- (void)openSettingsMenuAction:(id)sender {
+  (void)sender;
+  [self dispatchMenuAction:@"open-settings" reveal:YES];
+}
+
+- (void)performNativePasteAsPlainText {
+  if (![NSApp sendAction:@selector(pasteAsPlainText:) to:nil from:nil]) {
+    [NSApp sendAction:@selector(paste:) to:nil from:nil];
+  }
+}
+
+- (void)pasteAsTextMenuAction:(id)sender {
+  (void)sender;
+  NSResponder *fr = NSApp.keyWindow.firstResponder;
+  BOOL insideMainWebView = (NSApp.keyWindow == self.window) &&
+      ((fr == self.webView) ||
+       ([fr isKindOfClass:[NSView class]] && [(NSView *)fr isDescendantOf:self.webView]));
+  if (insideMainWebView) {
+    [self dispatchMenuAction:@"paste-as-text" reveal:NO];
+  } else {
+    [self performNativePasteAsPlainText];
+  }
+}
+
+- (void)checkForUpdatesMenuAction:(id)sender {
+  (void)sender;
+  NSString *currentVer = [self appShortVersionString];
+  NSURL *apiUrl = [NSURL URLWithString:@"https://api.github.com/repos/jasonkneen/n3code/releases/latest"];
+  NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:apiUrl
+                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                 timeoutInterval:6.0];
+  [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+  [req setValue:[NSString stringWithFormat:@"N3Code/%@", currentVer] forHTTPHeaderField:@"User-Agent"];
+
+  [[[NSURLSession sharedSession] dataTaskWithRequest:req
+                                   completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+        ? ((NSHTTPURLResponse *)response).statusCode
+        : 0;
+    NSDictionary *json = nil;
+    if (status == 200 && data.length > 0) {
+      id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+      if ([parsed isKindOfClass:[NSDictionary class]]) json = (NSDictionary *)parsed;
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSAlert *alert = [[NSAlert alloc] init];
+      NSString *tagName = [json[@"tag_name"] isKindOfClass:[NSString class]] ? json[@"tag_name"] : nil;
+      NSString *htmlUrl = [json[@"html_url"] isKindOfClass:[NSString class]] ? json[@"html_url"] : nil;
+
+      if (tagName.length > 0) {
+        NSString *remoteVer = [tagName hasPrefix:@"v"] ? [tagName substringFromIndex:1] : tagName;
+        NSComparisonResult cmp = [currentVer compare:remoteVer options:NSNumericSearch];
+        if (cmp == NSOrderedAscending) {
+          alert.alertStyle = NSAlertStyleInformational;
+          alert.messageText = [NSString stringWithFormat:@"N3 Code %@ is available.", remoteVer];
+          alert.informativeText = [NSString stringWithFormat:@"You're running N3 Code %@.", currentVer];
+          [alert addButtonWithTitle:@"Open Release Page"];
+          [alert addButtonWithTitle:@"Later"];
+          if ([alert runModal] == NSAlertFirstButtonReturn && htmlUrl.length > 0) {
+            NSURL *u = [NSURL URLWithString:htmlUrl];
+            if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+          }
+          return;
+        }
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = @"You're up to date!";
+        alert.informativeText = [NSString stringWithFormat:@"N3 Code %@ is currently the newest version available.", currentVer];
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+      }
+
+      alert.alertStyle = NSAlertStyleInformational;
+      alert.messageText = @"Updates unavailable";
+      if (error != nil && status == 0) {
+        alert.informativeText = [NSString stringWithFormat:
+            @"Could not check for updates for N3 Code %@ (%@).",
+            currentVer, error.localizedDescription ?: @"network error"];
+      } else {
+        alert.informativeText = [NSString stringWithFormat:
+            @"Automatic updates are not available for this build of N3 Code (%@). Pull and rebuild from git, or check Releases on GitHub.",
+            currentVer];
+      }
+      [alert addButtonWithTitle:@"OK"];
+      [alert addButtonWithTitle:@"Open GitHub"];
+      if ([alert runModal] == NSAlertSecondButtonReturn) {
+        NSURL *repoUrl = [NSURL URLWithString:@"https://github.com/jasonkneen/n3code/releases"];
+        if (repoUrl) [[NSWorkspace sharedWorkspace] openURL:repoUrl];
+      }
+    });
+  }] resume];
+}
+
+- (void)stopWatchingCustomFrontendDirectory {
+  if (self.customFrontendWatchSource != nil) {
+    dispatch_source_cancel(self.customFrontendWatchSource);
+    self.customFrontendWatchSource = nil;
+  }
+  self.customFrontendWatchFd = -1;
+  self.customFrontendIndexMtime = nil;
+  self.customFrontendReloadScheduled = NO;
+}
+
+- (NSDate *)modificationDateForCustomIndex:(NSString *)dirPath {
+  if (dirPath.length == 0) return nil;
+  NSString *indexPath = [dirPath stringByAppendingPathComponent:@"index.html"];
+  NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:indexPath error:nil];
+  return attrs[NSFileModificationDate];
+}
+
+- (void)startWatchingCustomFrontendDirectory:(NSString *)dirPath {
+  [self stopWatchingCustomFrontendDirectory];
+  if (dirPath.length == 0) return;
+
+  int fd = open(dirPath.fileSystemRepresentation, O_EVTONLY);
+  if (fd < 0) return;
+  self.customFrontendWatchFd = fd;
+  self.customFrontendIndexMtime = [self modificationDateForCustomIndex:dirPath];
+
+  dispatch_source_t src = dispatch_source_create(
+      DISPATCH_SOURCE_TYPE_VNODE,
+      (uintptr_t)fd,
+      DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_EXTEND,
+      dispatch_get_main_queue());
+  if (!src) {
+    close(fd);
+    self.customFrontendWatchFd = -1;
+    return;
+  }
+
+  __weak T3DesktopDelegate *weakSelf = self;
+  dispatch_source_set_event_handler(src, ^{
+    T3DesktopDelegate *strongSelf = weakSelf;
+    if (!strongSelf || strongSelf.customFrontendDirectory.length == 0) return;
+    if (strongSelf.customFrontendReloadScheduled) return;
+    strongSelf.customFrontendReloadScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+      T3DesktopDelegate *s = weakSelf;
+      if (!s) return;
+      s.customFrontendReloadScheduled = NO;
+      NSString *dir = s.customFrontendDirectory;
+      if (dir.length == 0) return;
+      NSDate *nextMtime = [s modificationDateForCustomIndex:dir];
+      if (nextMtime != nil && (s.customFrontendIndexMtime == nil || ![nextMtime isEqualToDate:s.customFrontendIndexMtime])) {
+        s.customFrontendIndexMtime = nextMtime;
+        s.customFrontendActive = YES;
+        [s setupMainMenu];
+        [s hostLog:[NSString stringWithFormat:@"custom frontend build updated (%@), reloading", dir]];
+        [s.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"t3code://app/#/"]]];
+      }
+    });
+  });
+  dispatch_source_set_cancel_handler(src, ^{
+    close(fd);
+  });
+  self.customFrontendWatchSource = src;
+  dispatch_resume(src);
+}
+
+- (BOOL)loadConfiguredCustomFrontendIfValid {
+  if (self.customFrontendServer.length > 0) {
+    NSURL *u = [NSURL URLWithString:self.customFrontendServer];
+    if (u && u.host.length > 0 &&
+        ([[u.scheme lowercaseString] isEqualToString:@"http"] ||
+         [[u.scheme lowercaseString] isEqualToString:@"https"])) {
+      [self stopWatchingCustomFrontendDirectory];
+      self.customFrontendSchemeHandler.rootDirectory = nil;
+      self.customFrontendActive = YES;
+      [self setupMainMenu];
+      [self hostLog:[NSString stringWithFormat:@"loading custom frontend server=%@", u.absoluteString]];
+      [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+      return YES;
+    }
+    self.customFrontendActive = NO;
+    [self setupMainMenu];
+    return NO;
+  }
+
+  if (self.customFrontendDirectory.length > 0) {
+    NSString *dir = [self.customFrontendDirectory stringByStandardizingPath];
+    NSString *indexPath = [dir stringByAppendingPathComponent:@"index.html"];
+    BOOL isDir = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:indexPath isDirectory:&isDir] && !isDir) {
+      self.customFrontendSchemeHandler.rootDirectory = dir;
+      self.customFrontendActive = YES;
+      [self startWatchingCustomFrontendDirectory:dir];
+      [self setupMainMenu];
+      [self hostLog:[NSString stringWithFormat:@"loading custom frontend directory=%@ via t3code://app/#/", dir]];
+      [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"t3code://app/#/"]]];
+      return YES;
+    }
+    self.customFrontendSchemeHandler.rootDirectory = nil;
+    self.customFrontendActive = NO;
+    [self stopWatchingCustomFrontendDirectory];
+    [self setupMainMenu];
+    return NO;
+  }
+
+  return NO;
+}
+
+- (void)restoreBundledFrontendMenuAction:(id)sender {
+  (void)sender;
+  self.customFrontendServer = nil;
+  self.customFrontendDirectory = nil;
+  self.customFrontendActive = NO;
+  self.customFrontendSchemeHandler.rootDirectory = nil;
+  [self stopWatchingCustomFrontendDirectory];
+  [self saveDesktopSettings];
+  [self setupMainMenu];
+  NSURL *targetUrl = [self defaultFrontendUrl];
+  [self hostLog:[NSString stringWithFormat:@"restoring default frontend=%@", targetUrl.absoluteString ?: @"(null)"]];
+  if (targetUrl) {
+    [self.webView loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+  }
+}
+
+- (void)useCustomFrontendMenuAction:(id)sender {
+  (void)sender;
+  NSString *initialValue = [self currentCustomFrontendSource] ?: @"";
+
+  while (YES) {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Use Custom Frontend";
+    alert.informativeText =
+        @"Paste a development server URL (e.g. http://localhost:5173) or choose a build folder containing index.html.\n\n"
+         "Only use code you trust — a custom frontend runs with your desktop permissions.";
+
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 32)];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 4, 326, 24)];
+    field.placeholderString = @"http://localhost:5173 or ~/projects/t3code/apps/web/dist";
+    field.stringValue = initialValue;
+    field.usesSingleLineMode = YES;
+    field.cell.wraps = NO;
+    field.cell.scrollable = YES;
+
+    T3CustomFrontendBrowseHelper *browseHelper = [[T3CustomFrontendBrowseHelper alloc] init];
+    browseHelper.sourceField = field;
+    self.activeBrowseHelper = browseHelper;
+
+    NSButton *browseBtn = [NSButton buttonWithTitle:@"Browse…"
+                                             target:browseHelper
+                                             action:@selector(browseFolder:)];
+    browseBtn.frame = NSMakeRect(334, 2, 86, 28);
+    [accessory addSubview:field];
+    [accessory addSubview:browseBtn];
+
+    alert.accessoryView = accessory;
+    [alert addButtonWithTitle:@"Trust and Use"];
+    [alert addButtonWithTitle:@"Cancel"];
+    alert.window.initialFirstResponder = field;
+
+    NSModalResponse resp = [alert runModal];
+    self.activeBrowseHelper = nil;
+    if (resp != NSAlertFirstButtonReturn) {
+      return;
+    }
+
+    NSString *trimmed = [field.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    initialValue = trimmed;
+    if (trimmed.length == 0) {
+      NSAlert *errAlert = [[NSAlert alloc] init];
+      errAlert.alertStyle = NSAlertStyleWarning;
+      errAlert.messageText = @"Enter a URL or folder path";
+      errAlert.informativeText = @"Provide an http(s) development server URL or a local build folder containing index.html.";
+      [errAlert addButtonWithTitle:@"OK"];
+      [errAlert runModal];
+      continue;
+    }
+
+    NSString *lower = [trimmed lowercaseString];
+    if ([lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"]) {
+      NSURL *parsed = [NSURL URLWithString:trimmed];
+      if (!parsed || parsed.host.length == 0) {
+        NSAlert *errAlert = [[NSAlert alloc] init];
+        errAlert.alertStyle = NSAlertStyleWarning;
+        errAlert.messageText = @"Invalid frontend URL";
+        errAlert.informativeText = @"Enter a valid http:// or https:// URL, such as http://localhost:5173.";
+        [errAlert addButtonWithTitle:@"OK"];
+        [errAlert runModal];
+        continue;
+      }
+      self.customFrontendServer = parsed.absoluteString;
+      self.customFrontendDirectory = nil;
+      [self saveDesktopSettings];
+      [self loadConfiguredCustomFrontendIfValid];
+      return;
+    }
+
+    NSString *expanded = [[trimmed stringByExpandingTildeInPath] stringByStandardizingPath];
+    BOOL isDir = NO;
+    NSString *indexPath = [expanded stringByAppendingPathComponent:@"index.html"];
+    BOOL hasIndex = [[NSFileManager defaultManager] fileExistsAtPath:indexPath isDirectory:&isDir] && !isDir;
+    if (!hasIndex) {
+      NSAlert *errAlert = [[NSAlert alloc] init];
+      errAlert.alertStyle = NSAlertStyleWarning;
+      errAlert.messageText = @"index.html not found";
+      errAlert.informativeText = [NSString stringWithFormat:@"Could not find index.html inside:\n%@", expanded];
+      [errAlert addButtonWithTitle:@"OK"];
+      [errAlert runModal];
+      continue;
+    }
+
+    self.customFrontendServer = nil;
+    self.customFrontendDirectory = expanded;
+    [self saveDesktopSettings];
+    [self loadConfiguredCustomFrontendIfValid];
+    return;
+  }
+}
+
+- (NSMenu *)buildContextMenuFromItems:(NSArray *)items handler:(T3ContextMenuHandler *)handler {
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+  menu.autoenablesItems = NO;
+
+  for (id raw in items) {
+    if (![raw isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary *item = (NSDictionary *)raw;
+    NSString *itemId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : nil;
+    NSString *label = [item[@"label"] isKindOfClass:[NSString class]] ? item[@"label"] : nil;
+    if (itemId.length == 0 || label.length == 0) continue;
+    if ([item[@"header"] isKindOfClass:[NSNumber class]] && [item[@"header"] boolValue]) continue;
+
+    if ([item[@"separatorBefore"] isKindOfClass:[NSNumber class]] &&
+        [item[@"separatorBefore"] boolValue] &&
+        menu.numberOfItems > 0) {
+      [menu addItem:[NSMenuItem separatorItem]];
+    }
+
+    NSString *detail = [item[@"detail"] isKindOfClass:[NSString class]] ? item[@"detail"] : nil;
+    NSString *title = detail.length > 0 ? [NSString stringWithFormat:@"%@ (%@)", label, detail] : label;
+    BOOL disabled = [item[@"disabled"] isKindOfClass:[NSNumber class]] && [item[@"disabled"] boolValue];
+    BOOL destructive = [item[@"destructive"] isKindOfClass:[NSNumber class]] && [item[@"destructive"] boolValue];
+
+    NSMenuItem *mi = nil;
+    NSArray *children = [item[@"children"] isKindOfClass:[NSArray class]] ? item[@"children"] : nil;
+    if (children.count > 0) {
+      NSMenu *sub = [self buildContextMenuFromItems:children handler:handler];
+      if (sub.numberOfItems == 0) continue;
+      mi = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+      mi.submenu = sub;
+    } else {
+      mi = [[NSMenuItem alloc] initWithTitle:title
+                                      action:@selector(handleContextMenuItem:)
+                               keyEquivalent:@""];
+      mi.target = handler;
+      mi.representedObject = itemId;
+    }
+    mi.enabled = !disabled;
+
+    if ([item[@"checked"] isKindOfClass:[NSNumber class]]) {
+      mi.state = [item[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+
+    if (destructive && !disabled) {
+      NSDictionary *attrs = @{
+        NSForegroundColorAttributeName: [NSColor systemRedColor],
+        NSFontAttributeName: [NSFont menuFontOfSize:0],
+      };
+      mi.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:attrs];
+    }
+
+    NSString *iconImage = [item[@"iconImage"] isKindOfClass:[NSString class]] ? item[@"iconImage"] : nil;
+    if (iconImage.length > 0) {
+      NSRange comma = [iconImage rangeOfString:@","];
+      if (comma.location != NSNotFound) {
+        NSString *b64 = [iconImage substringFromIndex:comma.location + 1];
+        NSData *imgData = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (imgData.length > 0) {
+          NSImage *img = [[NSImage alloc] initWithData:imgData];
+          if (img) {
+            img.size = NSMakeSize(16.0, 16.0);
+            mi.image = img;
+          }
+        }
+      }
+    }
+
+    [menu addItem:mi];
+  }
+
+  return menu;
 }
 
 - (void)syncMacosWindowButtons {
@@ -392,22 +1332,291 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   [self.webView reload];
 }
 
+- (void)forceReloadWebView:(id)sender {
+  (void)sender;
+  [self.webView reloadFromOrigin];
+}
+
+- (void)toggleDevToolsMenuAction:(id)sender {
+  (void)sender;
+  if (![self toggleWebInspectorForWebView:self.webView forceShow:NO]) {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Web Inspector";
+    alert.informativeText = @"Open Safari → Develop → N3 Code to inspect this window.";
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
+  }
+}
+
+- (void)emitMainWindowZoom {
+  CGFloat zoom = self.webView ? self.webView.pageZoom : 1.0;
+  [self emitEvent:@"window:zoom" data:@{ @"zoomFactor": @(zoom) }];
+}
+
 - (void)zoomInWebView:(id)sender {
   (void)sender;
-  self.webView.pageZoom = MIN(3.0, self.webView.pageZoom + 0.1);
+  self.webView.pageZoom = MIN(3.0, round((self.webView.pageZoom + 0.1) * 100.0) / 100.0);
   [self syncMacosWindowButtons];
+  [self emitMainWindowZoom];
 }
 
 - (void)zoomOutWebView:(id)sender {
   (void)sender;
-  self.webView.pageZoom = MAX(0.5, self.webView.pageZoom - 0.1);
+  self.webView.pageZoom = MAX(0.5, round((self.webView.pageZoom - 0.1) * 100.0) / 100.0);
   [self syncMacosWindowButtons];
+  [self emitMainWindowZoom];
 }
 
 - (void)resetZoomWebView:(id)sender {
   (void)sender;
   self.webView.pageZoom = 1.0;
   [self syncMacosWindowButtons];
+  [self emitMainWindowZoom];
+}
+
+- (void)loadDesktopSettings {
+  self.serverExposureMode = @"local-only";
+  self.tailscaleServeEnabled = NO;
+  self.tailscaleServePort = 443;
+  self.customFrontendServer = nil;
+  self.customFrontendDirectory = nil;
+  self.customFrontendActive = NO;
+  if (self.t3HomeDir.length == 0) return;
+  NSString *path = [self.t3HomeDir stringByAppendingPathComponent:@"desktop-settings.json"];
+  NSData *data = [NSData dataWithContentsOfFile:path];
+  if (!data) return;
+  id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![parsed isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary *dict = (NSDictionary *)parsed;
+  NSString *mode = dict[@"serverExposureMode"];
+  if ([mode isKindOfClass:[NSString class]] &&
+      ([mode isEqualToString:@"network-accessible"] || [mode isEqualToString:@"local-only"])) {
+    self.serverExposureMode = mode;
+  }
+  if ([dict[@"tailscaleServeEnabled"] isKindOfClass:[NSNumber class]]) {
+    self.tailscaleServeEnabled = [dict[@"tailscaleServeEnabled"] boolValue];
+  }
+  if ([dict[@"tailscaleServePort"] isKindOfClass:[NSNumber class]]) {
+    NSInteger p = [dict[@"tailscaleServePort"] integerValue];
+    if (p >= 1 && p <= 65535) {
+      self.tailscaleServePort = (uint16_t)p;
+    }
+  }
+  NSDictionary *cf = [dict[@"customFrontend"] isKindOfClass:[NSDictionary class]] ? dict[@"customFrontend"] : nil;
+  if (cf) {
+    NSString *server = [cf[@"server"] isKindOfClass:[NSString class]] ? cf[@"server"] : nil;
+    NSString *dir = [cf[@"directory"] isKindOfClass:[NSString class]] ? cf[@"directory"] : nil;
+    if (server.length > 0) {
+      self.customFrontendServer = server;
+    } else if (dir.length > 0) {
+      self.customFrontendDirectory = dir;
+    }
+  }
+}
+
+- (void)saveDesktopSettings {
+  if (self.t3HomeDir.length == 0) return;
+  NSString *path = [self.t3HomeDir stringByAppendingPathComponent:@"desktop-settings.json"];
+  NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"serverExposureMode": self.serverExposureMode ?: @"local-only",
+    @"tailscaleServeEnabled": @(self.tailscaleServeEnabled),
+    @"tailscaleServePort": @(self.tailscaleServePort > 0 ? self.tailscaleServePort : 443),
+  }];
+  if (self.customFrontendServer.length > 0) {
+    dict[@"customFrontend"] = @{ @"server": self.customFrontendServer };
+  } else if (self.customFrontendDirectory.length > 0) {
+    dict[@"customFrontend"] = @{ @"directory": self.customFrontendDirectory };
+  }
+  NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
+  if (data) {
+    [data writeToFile:path atomically:YES];
+  }
+}
+
+- (NSDictionary *)buildExposureStateDict {
+  BOOL isNetwork = [self.serverExposureMode isEqualToString:@"network-accessible"];
+  NSDictionary *net = scanNetworkInterfaces();
+  NSString *lanHost = [net[@"lanHost"] isKindOfClass:[NSString class]] ? net[@"lanHost"] : nil;
+  NSString *endpointUrl = (isNetwork && lanHost.length > 0 && self.serverPort > 0)
+      ? [NSString stringWithFormat:@"http://%@:%u", lanHost, self.serverPort]
+      : nil;
+  return @{
+    @"mode": isNetwork ? @"network-accessible" : @"local-only",
+    @"endpointUrl": endpointUrl ?: [NSNull null],
+    @"advertisedHost": (isNetwork && lanHost.length > 0) ? lanHost : [NSNull null],
+    @"tailscaleServeEnabled": @(self.tailscaleServeEnabled),
+    @"tailscaleServePort": @(self.tailscaleServePort > 0 ? self.tailscaleServePort : 443),
+  };
+}
+
+- (NSArray<NSDictionary *> *)buildAdvertisedEndpointsArray {
+  NSMutableArray<NSDictionary *> *endpoints = [NSMutableArray array];
+  uint16_t port = self.serverPort;
+  if (port == 0) return endpoints;
+
+  BOOL isNetwork = [self.serverExposureMode isEqualToString:@"network-accessible"];
+  NSDictionary *net = scanNetworkInterfaces();
+  NSString *lanHost = [net[@"lanHost"] isKindOfClass:[NSString class]] ? net[@"lanHost"] : nil;
+  NSArray<NSString *> *ifaceTsIps = [net[@"tailscaleIps"] isKindOfClass:[NSArray class]] ? net[@"tailscaleIps"] : @[];
+  BOOL hasTailscaleV6 = [net[@"hasTailscaleV6"] boolValue];
+
+  NSDictionary *coreProvider = @{
+    @"id": @"desktop-core",
+    @"label": @"Desktop",
+    @"kind": @"core",
+    @"isAddon": @NO,
+  };
+  NSDictionary *tsProvider = @{
+    @"id": @"tailscale",
+    @"label": @"Tailscale",
+    @"kind": @"private-network",
+    @"isAddon": @YES,
+  };
+  NSDictionary *vpnProvider = @{
+    @"id": @"vpn",
+    @"label": @"VPN",
+    @"kind": @"private-network",
+    @"isAddon": @YES,
+  };
+
+  NSString *localHttp = [NSString stringWithFormat:@"http://127.0.0.1:%u", port];
+  NSString *localWs = [NSString stringWithFormat:@"ws://127.0.0.1:%u", port];
+  [endpoints addObject:@{
+    @"id": [NSString stringWithFormat:@"loopback:%@", localHttp],
+    @"label": @"This computer",
+    @"provider": coreProvider,
+    @"httpBaseUrl": localHttp,
+    @"wsBaseUrl": localWs,
+    @"reachability": @"loopback",
+    @"compatibility": @{
+      @"hostedHttpsApp": @"compatible",
+      @"desktopApp": @"compatible",
+    },
+    @"source": @"desktop-core",
+    @"status": @"available",
+    @"isDefault": @(!isNetwork || lanHost.length == 0),
+    @"description": @"Only reachable from this machine.",
+  }];
+
+  if (isNetwork && lanHost.length > 0) {
+    NSString *lanHttp = [NSString stringWithFormat:@"http://%@:%u", lanHost, port];
+    NSString *lanWs = [NSString stringWithFormat:@"ws://%@:%u", lanHost, port];
+    [endpoints addObject:@{
+      @"id": [NSString stringWithFormat:@"lan:%@", lanHttp],
+      @"label": @"Local network",
+      @"provider": coreProvider,
+      @"httpBaseUrl": lanHttp,
+      @"wsBaseUrl": lanWs,
+      @"reachability": @"lan",
+      @"compatibility": @{
+        @"hostedHttpsApp": @"mixed-content-blocked",
+        @"desktopApp": @"compatible",
+      },
+      @"source": @"desktop-core",
+      @"status": @"available",
+      @"isDefault": @YES,
+      @"description": @"Reachable from devices on the same local network.",
+    }];
+  }
+
+  // Only probe Tailscale when Network access or Tailscale Serve is enabled.
+  if (isNetwork || self.tailscaleServeEnabled) {
+    NSDictionary *tsStatus = readTailscaleStatusDict();
+    NSArray<NSString *> *statusIps = [tsStatus[@"tailnetIpv4Addresses"] isKindOfClass:[NSArray class]]
+        ? tsStatus[@"tailnetIpv4Addresses"]
+        : @[];
+    NSString *magicDns = [tsStatus[@"magicDnsName"] isKindOfClass:[NSString class]]
+        ? tsStatus[@"magicDnsName"]
+        : nil;
+    BOOL hostRunsTailscale = (statusIps.count > 0 || hasTailscaleV6 || magicDns.length > 0);
+
+    NSMutableSet<NSString *> *seenIps = [NSMutableSet set];
+    NSMutableArray<NSString *> *allTsCandidates = [NSMutableArray arrayWithArray:statusIps];
+    for (NSString *ip in ifaceTsIps) {
+      if (![allTsCandidates containsObject:ip]) [allTsCandidates addObject:ip];
+    }
+    for (NSString *ip in allTsCandidates) {
+      if ([seenIps containsObject:ip]) continue;
+      BOOL isTailscaleAddr = [statusIps containsObject:ip] || hasTailscaleV6;
+      if (!isTailscaleAddr && hostRunsTailscale) continue;
+      [seenIps addObject:ip];
+      NSString *ipHttp = [NSString stringWithFormat:@"http://%@:%u", ip, port];
+      NSString *ipWs = [NSString stringWithFormat:@"ws://%@:%u", ip, port];
+      [endpoints addObject:@{
+        @"id": [NSString stringWithFormat:@"%@:%@", isTailscaleAddr ? @"tailscale-ip" : @"vpn-ip", ipHttp],
+        @"label": isTailscaleAddr ? @"Tailscale IP" : @"VPN IP",
+        @"provider": isTailscaleAddr ? tsProvider : vpnProvider,
+        @"httpBaseUrl": ipHttp,
+        @"wsBaseUrl": ipWs,
+        @"reachability": @"private-network",
+        @"compatibility": @{
+          @"hostedHttpsApp": @"mixed-content-blocked",
+          @"desktopApp": @"compatible",
+        },
+        @"source": @"desktop-addon",
+        @"status": @"available",
+        @"description": isTailscaleAddr
+            ? @"Reachable from devices on the same Tailnet."
+            : @"Reachable from devices on the same VPN.",
+      }];
+    }
+
+    if (magicDns.length > 0) {
+      uint16_t servePort = self.tailscaleServePort > 0 ? self.tailscaleServePort : 443;
+      NSString *httpsUrl = servePort == 443
+          ? [NSString stringWithFormat:@"https://%@", magicDns]
+          : [NSString stringWithFormat:@"https://%@:%u", magicDns, servePort];
+      NSString *wssUrl = servePort == 443
+          ? [NSString stringWithFormat:@"wss://%@", magicDns]
+          : [NSString stringWithFormat:@"wss://%@:%u", magicDns, servePort];
+      BOOL isReachable = NO;
+      if (self.tailscaleServeEnabled) {
+        NSString *localEnvId = readLocalEnvironmentId(port);
+        isReachable = probeTailscaleHttpsEndpoint(httpsUrl, localEnvId);
+      }
+      [endpoints addObject:@{
+        @"id": [NSString stringWithFormat:@"tailscale-magicdns:%@", httpsUrl],
+        @"label": @"Tailscale HTTPS",
+        @"provider": tsProvider,
+        @"httpBaseUrl": httpsUrl,
+        @"wsBaseUrl": wssUrl,
+        @"reachability": @"private-network",
+        @"compatibility": @{
+          @"hostedHttpsApp": isReachable ? @"compatible" : @"requires-configuration",
+          @"desktopApp": @"compatible",
+        },
+        @"source": @"desktop-addon",
+        @"status": isReachable ? @"available" : @"unavailable",
+        @"description": isReachable
+            ? @"HTTPS endpoint served by Tailscale Serve."
+            : @"MagicDNS hostname. Configure Tailscale Serve for HTTPS access.",
+      }];
+    }
+  }
+  return endpoints;
+}
+
+- (BOOL)restartRealServer {
+  if (self.serverTask != nil && self.serverTask.isRunning) {
+    [self hostLog:[NSString stringWithFormat:@"stopping embedded server (pid=%d) for exposure change", self.serverTask.processIdentifier]];
+    [self.serverTask terminate];
+    for (int i = 0; i < 40 && self.serverTask.isRunning; i++) {
+      usleep(100000);
+    }
+    if (self.serverTask.isRunning) {
+      kill(self.serverTask.processIdentifier, SIGKILL);
+      usleep(200000);
+    }
+    self.serverTask = nil;
+  }
+  self.bearerAccessToken = nil;
+  BOOL ok = [self startRealServer];
+  if (ok && self.tailscaleServeEnabled) {
+    // Allow manageTailscaleServe to finish publishing the MagicDNS route.
+    usleep(800000);
+  }
+  return ok;
 }
 
 - (BOOL)startRealServer {
@@ -437,15 +1646,23 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     repoRoot = (envRoot && envRoot[0]) ? [NSString stringWithUTF8String:envRoot] : self.t3HomeDir;
   }
 
-  const char *envPort = getenv("T3CODE_PORT");
-  long parsedPort = (envPort && envPort[0]) ? strtol(envPort, NULL, 10) : 0;
-  self.serverPort = (parsedPort > 0 && parsedPort <= 65535)
-                        ? (uint16_t)parsedPort
-                        : pickFreeLoopbackPort();
-  self.bootstrapToken = generateHexToken(32);
+  if (self.serverPort == 0) {
+    const char *envPort = getenv("T3CODE_PORT");
+    long parsedPort = (envPort && envPort[0]) ? strtol(envPort, NULL, 10) : 0;
+    self.serverPort = (parsedPort > 0 && parsedPort <= 65535)
+                          ? (uint16_t)parsedPort
+                          : pickFreeLoopbackPort();
+  }
+  if (self.bootstrapToken.length == 0) {
+    self.bootstrapToken = generateHexToken(32);
+  }
+
+  BOOL isNetwork = [self.serverExposureMode isEqualToString:@"network-accessible"];
+  NSString *bindHost = isNetwork ? @"0.0.0.0" : @"127.0.0.1";
+  uint16_t servePort = self.tailscaleServePort > 0 ? self.tailscaleServePort : 443;
 
   // Build exact DesktopBackendBootstrap JSON via our 100% static scriptc core
-  NSData *hostData = [@"127.0.0.1" dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *hostData = [bindHost dataUsingEncoding:NSUTF8StringEncoding];
   NSData *homeData = [self.t3HomeDir dataUsingEncoding:NSUTF8StringEncoding];
   NSData *tokData = [self.bootstrapToken dataUsingEncoding:NSUTF8StringEncoding];
   const uint8_t *outPtr = NULL;
@@ -455,6 +1672,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
       (const uint8_t *)hostData.bytes, hostData.length,
       (const uint8_t *)homeData.bytes, homeData.length,
       (const uint8_t *)tokData.bytes, tokData.length,
+      self.tailscaleServeEnabled ? true : false,
+      (double)servePort,
       &outPtr, &outLen);
   NSString *bootstrapJson = copyCoreString(outPtr, outLen);
 
@@ -480,7 +1699,9 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   env[@"PATH"] = augmentedPathForChild(nodeBin);
   env[@"T3CODE_HOME"] = self.t3HomeDir;
   env[@"T3CODE_PORT"] = [NSString stringWithFormat:@"%u", self.serverPort];
-  env[@"T3CODE_HOST"] = @"127.0.0.1";
+  env[@"T3CODE_HOST"] = bindHost;
+  env[@"T3CODE_TAILSCALE_SERVE"] = self.tailscaleServeEnabled ? @"true" : @"false";
+  env[@"T3CODE_TAILSCALE_SERVE_PORT"] = [NSString stringWithFormat:@"%u", servePort];
   [env removeObjectForKey:@"PORT"];
   [env removeObjectForKey:@"ELECTRON_RUN_AS_NODE"];
   task.environment = env;
@@ -630,7 +1851,9 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"  var voiceListeners = new Set();\n"
     @"  var recordingInputListeners = new Set();\n"
     @"  var fullscreenListeners = new Set();\n"
+    @"  var menuActionListeners = new Set();\n"
     @"  var isWindowFullscreen = false;\n"
+    @"  var currentWindowZoom = 1;\n"
     @"  var tabStates = new Map();\n"
     @"  var noopUnsub = function(){ return function(){}; };\n"
     @"  var bootstrapList = [%@];\n"
@@ -676,6 +1899,14 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"    if (evt.type === 'window:fullscreen' && evt.data) {\n"
     @"      isWindowFullscreen = Boolean(evt.data.fullscreen);\n"
     @"      fullscreenListeners.forEach(function(fn){ try { fn(isWindowFullscreen); } catch(e){} });\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'window:zoom' && evt.data && typeof evt.data.zoomFactor === 'number') {\n"
+    @"      currentWindowZoom = evt.data.zoomFactor;\n"
+    @"      return;\n"
+    @"    }\n"
+    @"    if (evt.type === 'menu:action' && evt.data && typeof evt.data.action === 'string') {\n"
+    @"      menuActionListeners.forEach(function(fn){ try { fn(evt.data.action); } catch(e){} });\n"
     @"      return;\n"
     @"    }\n"
     @"    if (evt.type === 'preview:pointer' && evt.data) {\n"
@@ -877,8 +2108,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"  var defaultCliState = { supported: false, installedPath: null, onPath: false, launcherPath: null };\n"
     @"  var defaultExposureState = {\n"
     @"    mode: 'local-only',\n"
-    @"    endpointUrl: httpBaseUrl,\n"
-    @"    advertisedHost: '127.0.0.1',\n"
+    @"    endpointUrl: null,\n"
+    @"    advertisedHost: null,\n"
     @"    tailscaleServeEnabled: false,\n"
     @"    tailscaleServePort: 443\n"
     @"  };\n"
@@ -892,11 +2123,20 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"  };\n"
     @"  var defaultSnapShotState = {\n"
     @"    mode: 'unavailable',\n"
-    @"    shortcut: 'CommandOrControl+Shift+2',\n"
+    @"    shortcut: { kind: 'both-shift-keys' },\n"
     @"    shortcutRegistered: false,\n"
     @"    shortcutMessage: null,\n"
     @"    message: null\n"
     @"  };\n"
+    @"  if (typeof window.queryLocalFonts !== 'function') {\n"
+    @"    window.queryLocalFonts = async function(){\n"
+    @"      try {\n"
+    @"        var r = await invokeNative('system.listFonts', '');\n"
+    @"        var list = (r && r.ok && r.result) ? JSON.parse(r.result) : [];\n"
+    @"        return Array.isArray(list) ? list.map(function(f){ return { family: String(f) }; }) : [];\n"
+    @"      } catch(e) { return []; }\n"
+    @"    };\n"
+    @"  }\n"
     @"  window.desktopBridge = {\n"
     @"    connectConfig: null,\n"
     @"    getAppBranding: function(){ return { baseName: 'N3 Code', stageLabel: 'Beta', displayName: 'N3 Code (Beta)' }; },\n"
@@ -954,10 +2194,26 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"    onSshPasswordPrompt: noopUnsub,\n"
     @"    onSshPasswordPromptSettled: noopUnsub,\n"
     @"    resolveSshPasswordPrompt: async function(){},\n"
-    @"    getServerExposureState: async function(){ return defaultExposureState; },\n"
-    @"    setServerExposureMode: async function(m){ return Object.assign({}, defaultExposureState, { mode: m }); },\n"
-    @"    setTailscaleServeEnabled: async function(inp){ return Object.assign({}, defaultExposureState, { tailscaleServeEnabled: Boolean(inp && inp.enabled) }); },\n"
-    @"    getAdvertisedEndpoints: async function(){ return []; },\n"
+    @"    getServerExposureState: async function(){\n"
+    @"      var r = await invokeNative('server.getExposureState', '');\n"
+    @"      if (r && r.ok && r.result) { try { return JSON.parse(r.result); } catch(e){} }\n"
+    @"      return defaultExposureState;\n"
+    @"    },\n"
+    @"    setServerExposureMode: async function(m){\n"
+    @"      var r = await invokeNative('server.setExposureMode', String(m || 'local-only'));\n"
+    @"      if (!r || !r.ok) throw new Error((r && r.error) || 'Failed to update network exposure');\n"
+    @"      return JSON.parse(r.result);\n"
+    @"    },\n"
+    @"    setTailscaleServeEnabled: async function(inp){\n"
+    @"      var r = await invokeNative('server.setTailscaleServe', JSON.stringify(inp || {}));\n"
+    @"      if (!r || !r.ok) throw new Error((r && r.error) || 'Failed to update Tailscale HTTPS');\n"
+    @"      return JSON.parse(r.result);\n"
+    @"    },\n"
+    @"    getAdvertisedEndpoints: async function(){\n"
+    @"      var r = await invokeNative('server.getAdvertisedEndpoints', '');\n"
+    @"      if (r && r.ok && r.result) { try { return JSON.parse(r.result); } catch(e){} }\n"
+    @"      return [];\n"
+    @"    },\n"
     @"    getWslState: async function(){ return defaultWslState; },\n"
     @"    setWslBackendEnabled: async function(){ return defaultWslState; },\n"
     @"    setWslDistro: async function(){ return defaultWslState; },\n"
@@ -970,7 +2226,10 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"    pickProjectFavicon: async function(){ return null; },\n"
     @"    pickThemeFiles: async function(){ return null; },\n"
     @"    setTheme: async function(){},\n"
-    @"    showContextMenu: async function(){ return null; },\n"
+    @"    showContextMenu: async function(items, position, source){\n"
+    @"      var r = await invokeNative('menu.showContextMenu', JSON.stringify({ items: Array.isArray(items) ? items : [], position: position || null, source: source || null }));\n"
+    @"      return (r && r.ok && typeof r.result === 'string' && r.result.length > 0) ? r.result : null;\n"
+    @"    },\n"
     @"    receiveProviderAuthCallback: async function(){ throw new Error('OAuth callback unavailable'); },\n"
     @"    cancelProviderAuthCallback: async function(){},\n"
     @"    startFileDrag: async function(){ return false; },\n"
@@ -980,13 +2239,13 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"    openSystemSettings: async function(){ return false; },\n"
     @"    checkSystemPermission: async function(){ return true; },\n"
     @"    probeRemoteEditors: async function(){ return ['vscode', 'cursor', 'zed']; },\n"
-    @"    pasteAsText: async function(){},\n"
-    @"    onMenuAction: noopUnsub,\n"
+    @"    pasteAsText: async function(){ await invokeNative('edit.pasteAsText', ''); },\n"
+    @"    onMenuAction: function(fn){ menuActionListeners.add(fn); return function(){ menuActionListeners.delete(fn); }; },\n"
     @"    onSnapShotEvent: noopUnsub,\n"
     @"    onQuitShortcut: noopUnsub,\n"
     @"    getWindowFullscreenState: function(){ return isWindowFullscreen; },\n"
     @"    onWindowFullscreenStateChange: function(fn){ fullscreenListeners.add(fn); return function(){ fullscreenListeners.delete(fn); }; },\n"
-    @"    getWindowZoomFactor: function(){ return 1; },\n"
+    @"    getWindowZoomFactor: function(){ return currentWindowZoom; },\n"
     @"    getUpdateState: async function(){ return defaultUpdateState; },\n"
     @"    setUpdateChannel: async function(c){ return Object.assign({}, defaultUpdateState, { channel: c || 'latest' }); },\n"
     @"    checkForUpdate: async function(){ return { checked: false, state: defaultUpdateState }; },\n"
@@ -1039,14 +2298,16 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.annotationSendEnabled = [NSMutableDictionary dictionary];
   self.artifactPaths = [NSMutableDictionary dictionary];
   self.findOrdinals = [NSMutableDictionary dictionary];
+  self.customFrontendWatchFd = -1;
   self.t3HomeDir = resolveT3HomeDir();
+  [self loadDesktopSettings];
   self.previewGuestScript = loadPreviewGuestScript(loadRuntimeHints());
   [self hostLog:[NSString stringWithFormat:@"preview-guest.js loaded (%lu bytes)",
                           (unsigned long)self.previewGuestScript.length]];
-  [self setupMainMenu];
 
   const char *devUrlEnv = getenv("T3CODE_DEV_URL") ?: getenv("VITE_DEV_SERVER_URL");
-  NSString *devUrl = (devUrlEnv && devUrlEnv[0]) ? [NSString stringWithUTF8String:devUrlEnv] : nil;
+  self.devUrl = (devUrlEnv && devUrlEnv[0]) ? [NSString stringWithUTF8String:devUrlEnv] : nil;
+  [self setupMainMenu];
 
   // Always start the real untouched apps/server unless T3CODE_SKIP_SERVER=1
   const char *skipServer = getenv("T3CODE_SKIP_SERVER");
@@ -1055,6 +2316,13 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   }
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+  self.customFrontendSchemeHandler = [[T3CustomFrontendSchemeHandler alloc] init];
+  [cfg setURLSchemeHandler:self.customFrontendSchemeHandler forURLScheme:@"t3code"];
+  @try {
+    [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+  } @catch (NSException *ex) {
+    (void)ex;
+  }
   WKUserContentController *ucc = cfg.userContentController;
   [ucc addScriptMessageHandler:self name:@"scriptc"];
 
@@ -1091,6 +2359,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.window.contentView.wantsLayer = YES;
 
   self.webView = [[T3WebView alloc] initWithFrame:self.window.contentView.bounds configuration:cfg];
+  self.webView.zoomActionTarget = self;
   if (@available(macOS 13.3, *)) {
     self.webView.inspectable = YES;
   }
@@ -1101,13 +2370,12 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   [self.window.contentView addSubview:self.webView];
 
-  NSURL *targetUrl =
-      devUrl != nil
-          ? [NSURL URLWithString:devUrl]
-          : [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#/", self.serverPort]];
-  [self hostLog:[NSString stringWithFormat:@"loading targetUrl=%@", targetUrl.absoluteString ?: @"(null)"]];
-  if (targetUrl) {
-    [self.webView loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+  if (![self loadConfiguredCustomFrontendIfValid]) {
+    NSURL *targetUrl = [self defaultFrontendUrl];
+    [self hostLog:[NSString stringWithFormat:@"loading targetUrl=%@", targetUrl.absoluteString ?: @"(null)"]];
+    if (targetUrl) {
+      [self.webView loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+    }
   }
   [self.window makeKeyAndOrderFront:nil];
   [self syncMacosWindowButtons];
@@ -1128,6 +2396,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  [self stopWatchingCustomFrontendDirectory];
   if (self.serverTask != nil && self.serverTask.isRunning) {
     [self.serverTask terminate];
   }
@@ -1226,6 +2495,23 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   return nil;
 }
 
+- (void)webView:(WKWebView *)webView
+    requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+                          initiatedByFrame:(WKFrameInfo *)frame
+                                      type:(WKMediaCaptureType)type
+                           decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler {
+  (void)frame;
+  BOOL isMainUi = (webView == self.webView);
+  BOOL isLoopback = [origin.host isEqualToString:@"127.0.0.1"] ||
+                    [origin.host isEqualToString:@"localhost"] ||
+                    [origin.host isEqualToString:@"::1"];
+  if (isMainUi && isLoopback && type == WKMediaCaptureTypeMicrophone) {
+    decisionHandler(WKPermissionDecisionGrant);
+    return;
+  }
+  decisionHandler(WKPermissionDecisionPrompt);
+}
+
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
   (void)navigation;
   NSString *wvId = [self idForChildWebView:webView];
@@ -1239,6 +2525,17 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   (void)navigation;
   if (webView == self.webView) {
     [self hostLog:[NSString stringWithFormat:@"didFinishNavigation: %@", webView.URL.absoluteString ?: @"(null)"]];
+    [self emitMainWindowZoom];
+    if ([self currentCustomFrontendSource].length > 0 && !self.customFrontendActive) {
+      NSString *loaded = webView.URL.absoluteString ?: @"";
+      BOOL matchesCustom =
+          (self.customFrontendDirectory.length > 0 && [loaded hasPrefix:@"t3code://"]) ||
+          (self.customFrontendServer.length > 0 && [loaded hasPrefix:self.customFrontendServer]);
+      if (matchesCustom) {
+        self.customFrontendActive = YES;
+        [self setupMainMenu];
+      }
+    }
     return;
   }
   NSString *wvId = [self idForChildWebView:webView];
@@ -1267,6 +2564,29 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
                             (long)error.code,
                             error.localizedDescription ?: @"",
                             webView.URL.absoluteString ?: @"(null)"]];
+    if (error.code != NSURLErrorCancelled && [self currentCustomFrontendSource].length > 0 && self.customFrontendActive) {
+      self.customFrontendActive = NO;
+      [self setupMainMenu];
+      NSString *src = [self currentCustomFrontendSource] ?: @"";
+      NSString *restoreTitle =
+          self.devUrl.length > 0 ? @"Use Default Frontend" : @"Use Bundled Frontend";
+      dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = @"Custom frontend failed to load";
+        alert.informativeText = [NSString stringWithFormat:@"Could not load %@.\n%@",
+                                 src, error.localizedDescription ?: @"Check that the server or build folder is available."];
+        [alert addButtonWithTitle:restoreTitle];
+        [alert addButtonWithTitle:@"Try Again"];
+        [alert addButtonWithTitle:@"Cancel"];
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertFirstButtonReturn) {
+          [self restoreBundledFrontendMenuAction:nil];
+        } else if (resp == NSAlertSecondButtonReturn) {
+          [self loadConfiguredCustomFrontendIfValid];
+        }
+      });
+    }
     return;
   }
   NSString *wvId = [self idForChildWebView:webView];
@@ -1314,6 +2634,11 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
     WKWebViewConfiguration *childCfg = [[WKWebViewConfiguration alloc] init];
     childCfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    @try {
+      [childCfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+    } @catch (NSException *ex) {
+      (void)ex;
+    }
     WKUserContentController *childUcc = childCfg.userContentController;
     [childUcc addScriptMessageHandler:self name:@"t3Guest"];
     if (self.previewGuestScript.length > 0) {
@@ -1399,9 +2724,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
         : @"document.querySelectorAll('audio,video').forEach(function(m){m.muted=false;});";
     [rec.webView evaluateJavaScript:js completionHandler:nil];
   } else if ([action isEqualToString:@"devtools"]) {
-    if (@available(macOS 13.3, *)) {
-      rec.webView.inspectable = YES;
-    }
+    [self toggleWebInspectorForWebView:rec.webView forceShow:YES];
     [self emitChildState:rec.webView id:wvId loading:rec.webView.isLoading];
   } else if ([action isEqualToString:@"navigate"]) {
     NSString *urlStr = params[@"url"] ?: @"";
@@ -1638,6 +2961,122 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
                     [self sendReply:reply];
                   }];
     return;
+  } else if ([op isEqualToString:@"server.getExposureState"]) {
+    NSDictionary *state = [self buildExposureStateDict];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+    reply[@"result"] = jsonData
+        ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]
+        : @"{}";
+  } else if ([op isEqualToString:@"server.getAdvertisedEndpoints"]) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSArray<NSDictionary *> *endpoints = [self buildAdvertisedEndpointsArray];
+      NSData *jsonData = [NSJSONSerialization dataWithJSONObject:endpoints options:0 error:nil];
+      NSString *jsonStr = jsonData
+          ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]
+          : @"[]";
+      dispatch_async(dispatch_get_main_queue(), ^{
+        reply[@"result"] = jsonStr;
+        [self sendReply:reply];
+      });
+    });
+    return;
+  } else if ([op isEqualToString:@"server.setExposureMode"]) {
+    NSString *mode = [req[@"payload"] isKindOfClass:[NSString class]] ? req[@"payload"] : @"local-only";
+    if (![mode isEqualToString:@"network-accessible"] && ![mode isEqualToString:@"local-only"]) {
+      reply[@"ok"] = @NO;
+      reply[@"error"] = @"Invalid server exposure mode";
+      [self sendReply:reply];
+      return;
+    }
+    if ([mode isEqualToString:@"network-accessible"]) {
+      NSDictionary *net = scanNetworkInterfaces();
+      BOOL hasLan = [net[@"lanHost"] isKindOfClass:[NSString class]] && ((NSString *)net[@"lanHost"]).length > 0;
+      BOOL hasTs = [net[@"tailscaleIps"] isKindOfClass:[NSArray class]] && ((NSArray *)net[@"tailscaleIps"]).count > 0;
+      if (!hasLan && !hasTs) {
+        reply[@"ok"] = @NO;
+        reply[@"error"] = @"No local network or Tailscale IPv4 address is available on this machine.";
+        [self sendReply:reply];
+        return;
+      }
+    }
+    NSString *prevMode = self.serverExposureMode;
+    BOOL changed = ![prevMode isEqualToString:mode];
+    self.serverExposureMode = mode;
+    [self saveDesktopSettings];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      BOOL restarted = YES;
+      if (changed && self.serverTask != nil) {
+        restarted = [self restartRealServer];
+      }
+      NSDictionary *state = [self buildExposureStateDict];
+      NSData *jsonData = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+      NSString *jsonStr = jsonData
+          ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]
+          : @"{}";
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!restarted) {
+          self.serverExposureMode = prevMode;
+          [self saveDesktopSettings];
+          reply[@"ok"] = @NO;
+          reply[@"error"] = @"Server failed to restart with updated network exposure.";
+        } else {
+          reply[@"result"] = jsonStr;
+        }
+        [self sendReply:reply];
+      });
+    });
+    return;
+  } else if ([op isEqualToString:@"server.setTailscaleServe"]) {
+    NSString *payload = [req[@"payload"] isKindOfClass:[NSString class]] ? req[@"payload"] : @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    BOOL enabled = [p isKindOfClass:[NSDictionary class]] ? [p[@"enabled"] boolValue] : NO;
+    uint16_t port = self.tailscaleServePort > 0 ? self.tailscaleServePort : 443;
+    if ([p isKindOfClass:[NSDictionary class]] && [p[@"port"] isKindOfClass:[NSNumber class]]) {
+      NSInteger pv = [p[@"port"] integerValue];
+      if (pv >= 1 && pv <= 65535) port = (uint16_t)pv;
+    }
+    BOOL prevEnabled = self.tailscaleServeEnabled;
+    uint16_t prevPort = self.tailscaleServePort;
+    self.tailscaleServeEnabled = enabled;
+    self.tailscaleServePort = port;
+    [self saveDesktopSettings];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      BOOL restarted = YES;
+      if (self.serverTask != nil) {
+        restarted = [self restartRealServer];
+      }
+      NSDictionary *state = [self buildExposureStateDict];
+      NSData *jsonData = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+      NSString *jsonStr = jsonData
+          ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]
+          : @"{}";
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!restarted) {
+          self.tailscaleServeEnabled = prevEnabled;
+          self.tailscaleServePort = prevPort;
+          [self saveDesktopSettings];
+          reply[@"ok"] = @NO;
+          reply[@"error"] = @"Server failed to restart with Tailscale HTTPS configuration.";
+        } else {
+          reply[@"result"] = jsonStr;
+        }
+        [self sendReply:reply];
+      });
+    });
+    return;
+  } else if ([op isEqualToString:@"system.listFonts"]) {
+    NSArray<NSString *> *families = [[NSFontManager sharedFontManager] availableFontFamilies] ?: @[];
+    NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:families.count];
+    for (NSString *family in families) {
+      if ([family isKindOfClass:[NSString class]] && family.length > 0 && ![family hasPrefix:@"."]) {
+        [filtered addObject:family];
+      }
+    }
+    [filtered sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:filtered options:0 error:nil];
+    reply[@"result"] = jsonData
+        ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]
+        : @"[]";
   } else if ([op isEqualToString:@"preview.setAnnotationTheme"]) {
     NSString *payload = req[@"payload"] ?: @"";
     id parsed = payload.length > 0
@@ -1899,6 +3338,36 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     } else {
       reply[@"ok"] = @NO;
     }
+  } else if ([op isEqualToString:@"edit.pasteAsText"]) {
+    [self performNativePasteAsPlainText];
+    reply[@"result"] = @"ok";
+  } else if ([op isEqualToString:@"menu.showContextMenu"]) {
+    NSString *payload = req[@"payload"] ?: @"{}";
+    NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSArray *items = ([p isKindOfClass:[NSDictionary class]] && [p[@"items"] isKindOfClass:[NSArray class]]) ? p[@"items"] : @[];
+    NSDictionary *pos = ([p isKindOfClass:[NSDictionary class]] && [p[@"position"] isKindOfClass:[NSDictionary class]]) ? p[@"position"] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      T3ContextMenuHandler *handler = [[T3ContextMenuHandler alloc] init];
+      NSMenu *menu = [self buildContextMenuFromItems:items handler:handler];
+      if (menu.numberOfItems > 0 && self.webView != nil) {
+        NSPoint pt;
+        if (pos && [pos[@"x"] isKindOfClass:[NSNumber class]] && [pos[@"y"] isKindOfClass:[NSNumber class]]) {
+          CGFloat zoom = self.webView.pageZoom > 0 ? self.webView.pageZoom : 1.0;
+          CGFloat x = [pos[@"x"] doubleValue] * zoom;
+          CGFloat y = [pos[@"y"] doubleValue] * zoom;
+          pt = self.webView.isFlipped ? NSMakePoint(x, y) : NSMakePoint(x, self.webView.bounds.size.height - y);
+        } else {
+          NSPoint winPt = [self.window convertPointFromScreen:[NSEvent mouseLocation]];
+          pt = [self.webView convertPoint:winPt fromView:nil];
+        }
+        [menu popUpMenuPositioningItem:nil atLocation:pt inView:self.webView];
+      }
+      NSMutableDictionary *asyncReply = [NSMutableDictionary
+          dictionaryWithObjectsAndKeys:reqId, @"id", @YES, @"ok", nil];
+      asyncReply[@"result"] = handler.selectedId ?: [NSNull null];
+      [self sendReply:asyncReply];
+    });
+    return;
   } else if ([op isEqualToString:@"dialog.pickFolder"]) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = NO;
@@ -1947,7 +3416,7 @@ static int runSelfTest(void) {
   const char *tok = "abc123";
   core_build_backend_bootstrap_json(
       4123.0, (const uint8_t *)h, strlen(h), (const uint8_t *)home, strlen(home),
-      (const uint8_t *)tok, strlen(tok), &ptr, &len);
+      (const uint8_t *)tok, strlen(tok), false, 443.0, &ptr, &len);
   BOOL bootstrapOk = (memmem(ptr, len, "\"desktopBootstrapToken\":\"abc123\"", 32) != NULL);
   core_reset_results();
 

@@ -132,9 +132,15 @@ export function buildBackendBootstrapJson(
   host: string,
   t3Home: string,
   token: string,
+  tailscaleServeEnabled: boolean,
+  tailscaleServePort: number,
 ): string {
   const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3773;
   const safeHost = host.trim().length > 0 ? host.trim() : "127.0.0.1";
+  const safeTailscalePort =
+    Number.isInteger(tailscaleServePort) && tailscaleServePort > 0 && tailscaleServePort <= 65535
+      ? tailscaleServePort
+      : 443;
   const payload = {
     mode: "desktop",
     noBrowser: true,
@@ -142,8 +148,8 @@ export function buildBackendBootstrapJson(
     t3Home,
     host: safeHost,
     desktopBootstrapToken: token,
-    tailscaleServeEnabled: false,
-    tailscaleServePort: 443,
+    tailscaleServeEnabled: Boolean(tailscaleServeEnabled),
+    tailscaleServePort: safeTailscalePort,
   };
   return JSON.stringify(payload);
 }

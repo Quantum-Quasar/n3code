@@ -33,7 +33,7 @@
     {
       "export": "buildBackendBootstrapJson",
       "symbol": "core_build_backend_bootstrap_json",
-      "params": ["f64", "string", "string", "string"],
+      "params": ["f64", "string", "string", "string", "bool", "f64"],
       "returns": "string"
     },
     {

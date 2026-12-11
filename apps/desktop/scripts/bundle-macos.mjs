@@ -63,6 +63,62 @@ if (NodeFS.existsSync(nativeServerBin) && libnodeDylib) {
     "utf8",
   );
 
+  // Bundle minimal darwin-arm64 local speech runtime (transcribe-cpp + Metal ggml + koffi + lamejs)
+  const resNodeModules = NodePath.join(resServerDir, "node_modules");
+  const serverNodeModules = NodePath.resolve(repoRoot, "apps/server/node_modules");
+  const pnpmStoreDir = NodePath.resolve(repoRoot, "node_modules/.pnpm");
+  const findPnpmPkg = (prefix, relPkg) => {
+    if (!NodeFS.existsSync(pnpmStoreDir)) return null;
+    for (const entry of NodeFS.readdirSync(pnpmStoreDir)) {
+      if (!entry.startsWith(prefix)) continue;
+      const candidate = NodePath.join(pnpmStoreDir, entry, "node_modules", relPkg);
+      if (NodeFS.existsSync(candidate)) return candidate;
+    }
+    return null;
+  };
+  const speechPkgs = [
+    {
+      name: "transcribe-cpp",
+      src: NodePath.join(serverNodeModules, "transcribe-cpp"),
+      skip: new Set(["scripts", "test"]),
+    },
+    {
+      name: "@transcribe-cpp/darwin-arm64-metal",
+      src: findPnpmPkg("@transcribe-cpp+darwin-arm64-metal@", "@transcribe-cpp/darwin-arm64-metal"),
+      skip: new Set(),
+    },
+    {
+      name: "koffi",
+      src: NodePath.join(serverNodeModules, "koffi"),
+      skip: new Set(["doc", "vendor"]),
+    },
+    {
+      name: "@koromix/koffi-darwin-arm64",
+      src: findPnpmPkg("@koromix+koffi-darwin-arm64@", "@koromix/koffi-darwin-arm64"),
+      skip: new Set(),
+    },
+    {
+      name: "@breezystack/lamejs",
+      src: NodePath.join(serverNodeModules, "@breezystack/lamejs"),
+      skip: new Set(),
+    },
+  ];
+  for (const pkg of speechPkgs) {
+    if (!pkg.src || !NodeFS.existsSync(pkg.src)) continue;
+    const realSrc = NodeFS.realpathSync(pkg.src);
+    const dest = NodePath.join(resNodeModules, pkg.name);
+    NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true });
+    NodeFS.cpSync(realSrc, dest, {
+      recursive: true,
+      filter: (srcPath) => {
+        if (srcPath === realSrc) return true;
+        const rel = NodePath.relative(realSrc, srcPath);
+        const top = rel.split(NodePath.sep)[0];
+        return !pkg.skip.has(top) && !srcPath.endsWith(".map");
+      },
+    });
+  }
+
   const webDistDir = NodePath.resolve(repoRoot, "apps/web/dist");
   if (NodeFS.existsSync(webDistDir)) {
     NodeFS.cpSync(webDistDir, resClientDir, {
@@ -156,6 +212,8 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
   ${hasIcon ? "<key>CFBundleIconFile</key><string>AppIcon</string>" : ""}
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>N3 Code uses your microphone for local voice dictation.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key><true/>
@@ -165,11 +223,21 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 
 NodeFS.writeFileSync(NodePath.resolve(appDir, "Contents/Info.plist"), plist, "utf8");
-for (const nested of [
+const signables = [
   NodePath.resolve(frameworksDir, "libnode.137.dylib"),
   NodePath.resolve(macosDir, "n3-server"),
   NodePath.resolve(macosDir, "dpty"),
-]) {
+];
+const collectNativeBins = (dir) => {
+  if (!NodeFS.existsSync(dir)) return;
+  for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+    const full = NodePath.join(dir, entry.name);
+    if (entry.isDirectory()) collectNativeBins(full);
+    else if (entry.name.endsWith(".dylib") || entry.name.endsWith(".node")) signables.push(full);
+  }
+};
+collectNativeBins(NodePath.join(resServerDir, "node_modules"));
+for (const nested of signables) {
   if (NodeFS.existsSync(nested)) {
     NodeChildProcess.execFileSync("codesign", ["--force", "--sign", "-", nested], {
       stdio: "inherit",

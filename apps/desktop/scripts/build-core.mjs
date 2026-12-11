@@ -55,6 +55,8 @@ extern void core_build_backend_bootstrap_json(
     const uint8_t *host_ptr, size_t host_len,
     const uint8_t *home_ptr, size_t home_len,
     const uint8_t *token_ptr, size_t token_len,
+    bool tailscale_serve_enabled,
+    double tailscale_serve_port,
     const uint8_t **out_ptr, size_t *out_len);
 extern void core_normalize_preview_url(const uint8_t *url_ptr, size_t url_len, const uint8_t **out_ptr, size_t *out_len);
 
