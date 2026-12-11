@@ -13086,14 +13086,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             .closeSession()
                             .pipe(Effect.timeoutOption(ACP_STOP_CONFIRM_TIMEOUT_MS)),
                         ).pipe(
-                          Effect.mapError(
-                            (cause) =>
-                              new ProviderAdapter.ProviderAdapterProtocolError({
-                                driver,
-                                detail:
-                                  "The agent refused to close its session; background work may still run",
-                                cause,
-                              }),
+                          // A refused close is as unconfirmed as a hung one; both offer Force stop.
+                          Effect.catch((cause) =>
+                            Effect.logWarning(
+                              "ACP agent refused to close its session on Stop; background work may still run",
+                              { driver, providerTurnId: turnInput.providerTurnId, cause },
+                            ).pipe(Effect.as(Option.none())),
                           ),
                         );
                         if (Option.isNone(closed)) {

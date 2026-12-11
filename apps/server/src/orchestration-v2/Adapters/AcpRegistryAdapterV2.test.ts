@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
+import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
@@ -3511,6 +3512,15 @@ describe("AcpRegistryAdapterV2", () => {
       gate.release("close-response");
       const refused = yield* Fiber.join(closing);
       assert.isTrue(Exit.isFailure(refused), "a refused close must not report a successful Stop");
+      assert.equal(
+        Exit.isFailure(refused)
+          ? Option.getOrNull(
+              Option.map(Cause.findErrorOption(refused.cause), (error) => error._tag),
+            )
+          : null,
+        "ProviderAdapterInterruptTimeoutError",
+        "a refused close must leave Stop unconfirmed so Force stop is offered",
+      );
       const terminal = idle.findLast((event) => event.type === "turn.terminal");
       assert.equal(
         terminal?.type === "turn.terminal" ? terminal.status : null,
