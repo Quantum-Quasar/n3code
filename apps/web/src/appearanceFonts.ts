@@ -151,7 +151,7 @@ function probeWidth(fontList: string, text = FONT_PROBE_TEXT): number | null {
   return fontProbeContext.measureText(text).width;
 }
 
-/** Probes canvas metrics because document.fonts.check() accepts uninstalled families. */
+/** Probes canvas metrics first, then DOM metrics (WebKit hides user fonts in canvas). */
 export function isFontFamilyAvailable(family: string): boolean {
   const families = cssFontFamilies(family);
   if (families === null) return false;
@@ -160,8 +160,12 @@ export function isFontFamilyAvailable(family: string): boolean {
     for (const generic of ["monospace", "serif", "sans-serif"]) {
       const baseline = probeWidth(generic);
       const candidate = probeWidth(`${families}, ${generic}`);
-      if (baseline === null || candidate === null) return false;
-      if (candidate !== baseline) return true;
+      if (baseline !== null && candidate !== null && candidate !== baseline) return true;
+    }
+    for (const generic of ["monospace", "serif", "sans-serif"]) {
+      const baseline = measureDomProbeWidth(generic);
+      const candidate = measureDomProbeWidth(`${families}, ${generic}`);
+      if (baseline !== null && candidate !== null && !widthsMatch(baseline, candidate)) return true;
     }
     return false;
   } catch {
@@ -185,10 +189,46 @@ function areFontAdvancesMonospace(advances: readonly number[]): boolean {
   return advances.every((advance) => Math.abs(advance - reference) < MONOSPACE_ADVANCE_TOLERANCE);
 }
 
+function isFontFamilyAvailableInCanvas(families: string): boolean {
+  for (const generic of ["monospace", "serif", "sans-serif"]) {
+    const baseline = probeWidth(generic);
+    const candidate = probeWidth(`${families}, ${generic}`);
+    if (baseline !== null && candidate !== null && candidate !== baseline) return true;
+  }
+  return false;
+}
+
+function measureDomGlyphWidth(fontFamily: string, glyph: string): number | null {
+  try {
+    const body = document.body;
+    if (!body) return null;
+    const span = document.createElement("span");
+    span.style.cssText =
+      "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;font-size:32px;";
+    span.style.fontFamily = fontFamily;
+    span.textContent = glyph;
+    body.appendChild(span);
+    const width = span.getBoundingClientRect().width;
+    span.remove();
+    return width > 0 ? width : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isMonospaceFamily(family: string): boolean {
   const families = cssFontFamilies(family);
   if (families === null) return true;
   try {
+    if (!isFontFamilyAvailableInCanvas(families)) {
+      const domAdvances: number[] = [];
+      for (const glyph of MONOSPACE_PROBE_GLYPHS) {
+        const w = measureDomGlyphWidth(`${families}, monospace`, glyph);
+        if (w === null) return true;
+        domAdvances.push(w);
+      }
+      return areFontAdvancesMonospace(domAdvances);
+    }
     if (fontProbeContext === undefined) {
       fontProbeContext = document.createElement("canvas").getContext("2d");
     }

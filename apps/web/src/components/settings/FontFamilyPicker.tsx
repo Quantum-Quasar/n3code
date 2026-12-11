@@ -66,10 +66,14 @@ export function discoverInstalledFonts(): void {
 
 let grantedProbeStarted = false;
 
-/** Electron and previously granted browsers need no user gesture to enumerate fonts. */
+/** Electron, native macOS desktop, and previously granted browsers need no user gesture to enumerate fonts. */
 function probeAlreadyGrantedPermission(): void {
   if (grantedProbeStarted || enumerationState.status !== "unknown") return;
   grantedProbeStarted = true;
+  if (typeof window !== "undefined" && "__T3_NATIVE_HOST__" in window) {
+    discoverInstalledFonts();
+    return;
+  }
   const permissions = typeof navigator !== "undefined" ? navigator.permissions : undefined;
   if (typeof permissions?.query !== "function") return;
   permissions.query({ name: "local-fonts" as PermissionName }).then(
